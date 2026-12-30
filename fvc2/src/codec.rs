@@ -34,7 +34,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5 }, lambda: 0.13, chroma_weight: 1.0, dirtx: true, filter: true, keyint: 0, par: true }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: true, keyint: 0, par: true }
     }
 }
 
@@ -325,38 +325,55 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// 静止画を目標サイズ以下で最も良くなる qp で符号化する。
+/// 静止画を目標サイズ以下で最も良くなるように符号化する。
+/// 軽い探索で qp の見当を付け、本来の探索で λ を 3 通り試して、2 乗誤差の最も小さいものを選ぶ。
 pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> (Vec<u8>, Frame, i32) {
-    let run = |qp: i32| {
-        let mut o = seq_header(f.p[0].w, f.p[0].h, (0, 1));
-        let mut e = Encoder::new(f.p[0].w, f.p[0].h, Config { qp, ..cfg.clone() });
-        let c = e.frame(f);
+    let (w, h) = (f.p[0].w, f.p[0].h);
+    let run = |qp: i32, cfg: &Config| {
+        let mut o = seq_header(w, h, (0, 1));
+        let c = Encoder::new(w, h, Config { qp, ..cfg.clone() }).frame(f);
         o.extend(c.data);
         (o, c.rec, qp)
     };
-    // 4 並列で範囲を絞る (結果はスレッド数に依存しない)
-    let (mut lo, mut hi) = (0, 127); // hi は収まる側とみなす
-    let mut best = None;
-    while hi - lo > 0 {
-        let qs: Vec<i32> = if hi - lo <= 4 { (lo..hi).collect() } else { (1..=4).map(|i| lo + (hi - lo) * i / 5).collect() };
-        let r: Vec<_> = std::thread::scope(|s| {
-            let v: Vec<_> = qs.iter().map(|&q| s.spawn(move || run(q))).collect();
-            v.into_iter().map(|t| t.join().unwrap()).collect()
-        });
-        let mut nlo = lo;
-        let mut nhi = hi;
-        for x in r {
-            let q = x.2;
-            if x.0.len() <= target {
-                if q < nhi {
-                    nhi = q;
-                    best = Some(x);
-                }
-                break;
-            }
-            nlo = q + 1;
-        }
-        (lo, hi) = (nlo, nhi);
+    let mut light = cfg.clone();
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0 };
+    light.filter = false;
+    let (mut lo, mut hi) = (0, 127);
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        if run(m, &light).0.len() <= target { hi = m } else { lo = m + 1 }
     }
-    best.unwrap_or_else(|| run(127))
+    let err = |r: &Frame| -> f64 { (0..3).map(|p| r.p[p].v.iter().zip(&f.p[p].v).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>()).sum() };
+    let mut best: Option<(f64, (Vec<u8>, Frame, i32))> = None;
+    let mut q = lo;
+    for k in [1.0, 0.8, 1.25] {
+        let c = Config { lambda: cfg.lambda * k, ..cfg.clone() };
+        let mut cur = run(q, &c);
+        // 収まるまで粗くし、収まったら余りがある限り細かくする
+        let mut fit = None;
+        while cur.0.len() > target && cur.2 < 127 {
+            cur = run(cur.2 + 1, &c);
+            if cur.0.len() <= target {
+                fit = Some(cur.clone());
+            }
+        }
+        if fit.is_none() {
+            while cur.2 > 0 {
+                let n = run(cur.2 - 1, &c);
+                if n.0.len() > target {
+                    break;
+                }
+                cur = n;
+            }
+            fit = Some(cur);
+        }
+        let r = fit.unwrap();
+        q = r.2;
+        let e = err(&r.1);
+        let better = best.as_ref().is_none_or(|b| (r.0.len() <= target, -e) > (b.1 .0.len() <= target, -b.0));
+        if better {
+            best = Some((e, r));
+        }
+    }
+    best.unwrap().1
 }
