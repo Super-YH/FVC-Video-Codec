@@ -17,6 +17,7 @@ pub struct Unit {
     pub lw: u8,
     pub lh: u8,
     pub mv: (i16, i16),
+    pub rf: u8,
 }
 
 #[derive(Clone)]
@@ -139,18 +140,29 @@ pub fn code_split<S: Bits>(s: &mut S, un: &Units, n: &Node, sp: Split) -> Split 
     Split::Ver
 }
 
-/// 葉の内容。
+/// 予測の参照元 1 つ。mode がインターなら、参照フレーム rf を mv だけ動かしたもの。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Src {
+    pub mode: u8,
+    pub rf: u8,
+    pub mv: (i16, i16),
+}
+
+/// 2 つの参照元の重み (1 つ目の分、/8)。0 番は 1 つ目だけを使う。
+pub const WEIGHT: [i32; 4] = [8, 4, 6, 2];
+
+/// 葉の内容。予測 = (WEIGHT[blend] * src[0] + (8 - WEIGHT[blend]) * src[1]) / 8
 #[derive(Clone, Debug, Default)]
 pub struct Leaf {
-    pub mode: u8,
-    pub mv: (i16, i16),
+    pub src: [Src; 2],
+    pub blend: u8,
     pub cmode: u8,
     pub tx: u8,
     pub nb: [u8; 3],
     pub q: [Vec<i32>; 3],
 }
 
-fn tree<S: Bits>(s: &mut S, cls: Cls, bits: u32, v: u32, ctx: impl Fn(u32) -> [u32; 3], sel: impl Fn(u32) -> u32) -> u32 {
+fn tree<S: Bits, const N: usize>(s: &mut S, cls: Cls, bits: u32, v: u32, ctx: impl Fn(u32) -> [u32; N], sel: impl Fn(u32) -> u32) -> u32 {
     let mut n = 1u32;
     for i in (0..bits).rev() {
         n = n << 1 | s.bit(cls, &ctx(n), sel(bits - 1 - i), (v >> i) & 1);
@@ -158,43 +170,84 @@ fn tree<S: Bits>(s: &mut S, cls: Cls, bits: u32, v: u32, ctx: impl Fn(u32) -> [u
     n - (1 << bits)
 }
 
-/// 予測モード。
-pub fn code_mode<S: Bits>(s: &mut S, un: &Units, n: &Node, inter: bool, mode: u8, mv: &mut (i16, i16)) -> u8 {
+/// 1 つ目の参照元。
+pub fn code_src<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src: Src) -> Src {
     let (x, y) = (n.x as i32, n.y as i32);
+    let mode = src.mode;
     let l = un.get(x - 1, y + n.h() as i32 - 1).or(un.get(x - 1, y));
     let a = un.get(x + n.w() as i32 - 1, y - 1).or(un.get(x, y - 1));
     let ml = l.map_or(63, |u| u.mode as u32);
     let ma = a.map_or(63, |u| u.mode as u32);
-    let kind = |m: u32| match m {
-        63 => 5u32,
-        m if m == MODE_INTER as u32 => 4,
-        0..=2 => m,
-        _ => 3,
-    };
     let sz = (n.lw + n.lh - 6) as u32; // 0..10
     let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
-    if inter {
+    if nref > 0 {
         let c = [kind(ml) | kind(ma) << 3, sq, sz | (l.is_some_and(|u| u.nb[0] > 0) as u32) << 4 | (a.is_some_and(|u| u.nb[0] > 0) as u32) << 5];
         if s.bit(Cls::Inter, &c, 0, (mode == MODE_INTER) as u32) != 0 {
-            code_mv(s, l, a, mv);
-            return MODE_INTER;
+            return code_motion(s, l, a, nref, src);
         }
     }
     let nk = kind(ml) | kind(ma) << 3;
     let k = tree(s, Cls::Mode, 2, (mode as u32).min(3), |t| [t | nk << 2, t | sz << 2 | kind(ml) << 6, t | sq << 2], |i| i);
     if k < 3 {
-        return k as u8;
+        return Src { mode: k as u8, ..Src::default() };
     }
     // 方向: 周囲の方向を文脈にした 2 分木 (33 値)
     let dir = |m: u32| if (3..36).contains(&m) { m - 3 } else { 33 };
     let (dl, da) = (dir(ml), dir(ma));
     let v = tree(s, Cls::Angle, 6, (mode as u32).max(3) - 3, |t| [t | dl << 6, t | da << 6, t | sq << 6], |i| i | ((dl < 33) as u32) << 3 | ((da < 33) as u32) << 4 | ((dl == da) as u32) << 5);
-    v.min(32) as u8 + 3
+    Src { mode: v.min(32) as u8 + 3, ..Src::default() }
 }
 
-fn code_mv<S: Bits>(s: &mut S, l: Option<&Unit>, a: Option<&Unit>, mv: &mut (i16, i16)) {
-    let f = |u: Option<&Unit>| u.filter(|u| u.mode == MODE_INTER).map(|u| u.mv);
-    let (pl, pa) = (f(l), f(a));
+fn kind(m: u32) -> u32 {
+    match m {
+        63 => 5,
+        m if m == MODE_INTER as u32 => 4,
+        0..=2 => m,
+        _ => 3,
+    }
+}
+
+/// 2 つ目の参照元と重み。1 つ目を文脈にする。
+pub fn code_blend<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src0: Src, src1: Src, blend: u8) -> (Src, u8) {
+    let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
+    let m0 = src0.mode as u32;
+    let p = (nref > 0) as u32;
+    if s.bit(Cls::Blend, &[m0 | p << 6, sq | p << 6, 256 + kind(m0) * 2 + p], p, (blend != 0) as u32) == 0 {
+        return (Src::default(), 0);
+    }
+    let b1 = s.bit(Cls::Blend, &[128 + m0, 128 + kind(m0), 300], 2, (blend == 1) as u32);
+    let bl = if b1 != 0 { 1 } else { 2 + s.bit(Cls::Blend, &[192 + m0, 160 + kind(m0), 301], 3, (blend == 3) as u32) as u8 };
+    if nref > 0 && s.bit(Cls::Mode2, &[512 + kind(m0), 512 + sq], 4, (src1.mode == MODE_INTER) as u32) != 0 {
+        let (x, y) = (n.x as i32, n.y as i32);
+        // 1 つ目と同じ種類なら、1 つ目の動きからの差分を送る
+        let u0 = Unit { mode: src0.mode, mv: src0.mv, rf: src0.rf, ..Unit::default() };
+        let l = if src0.mode == MODE_INTER { Some(&u0) } else { un.get(x - 1, y) };
+        return (code_motion(s, l, un.get(x, y - 1), nref, src1), bl);
+    }
+    let sz = (n.lw + n.lh - 6) as u32;
+    let k = tree(s, Cls::Mode2, 2, (src1.mode as u32).min(3), |t| [t | m0 << 2, t | sz << 2 | kind(m0) << 6], |i| i);
+    if k < 3 {
+        return (Src { mode: k as u8, ..Src::default() }, bl);
+    }
+    let v = tree(s, Cls::Angle2, 6, (src1.mode as u32).max(3) - 3, |t| [t | m0 << 6, t | sq << 6], |i| i);
+    (Src { mode: v.min(32) as u8 + 3, ..Src::default() }, bl)
+}
+
+fn code_motion<S: Bits>(s: &mut S, l: Option<&Unit>, a: Option<&Unit>, nref: usize, src: Src) -> Src {
+    let mut o = Src { mode: MODE_INTER, ..src };
+    if nref > 1 {
+        let r = |u: Option<&Unit>| u.map_or(3, |u| if u.mode == MODE_INTER { u.rf as u32 } else { 2 });
+        let c = 128 + r(l) * 4 + r(a);
+        o.rf = s.bit(Cls::Inter, &[c, c, 200], 4, o.rf as u32) as u8;
+    } else {
+        o.rf = 0;
+    }
+    let f = |u: Option<&Unit>| u.filter(|u| u.mode == MODE_INTER && u.rf == o.rf).map(|u| u.mv);
+    code_mv(s, f(l), f(a), &mut o.mv);
+    o
+}
+
+fn code_mv<S: Bits>(s: &mut S, pl: Option<(i16, i16)>, pa: Option<(i16, i16)>, mv: &mut (i16, i16)) {
     let same = (pl == pa) as u32;
     let av = pl.is_some() as u32 | (pa.is_some() as u32) << 1 | same << 2;
     // 左か上の動きの継承
@@ -278,33 +331,37 @@ pub fn tx_allowed(n: &Node) -> bool {
     n.lw <= 6 && n.lh <= 6
 }
 
+#[derive(Clone)]
 pub struct FrameCtx {
-    pub inter: bool,
+    /// 使える参照フレームの数 (0: I フレーム)
+    pub nref: usize,
     pub dirtx: bool,
 }
 
 /// 葉の構文。復号時は `lf` を埋める。
 pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &mut Leaf) {
-    lf.mode = code_mode(s, un, n, fc.inter, lf.mode, &mut lf.mv);
+    lf.src[0] = code_src(s, un, n, fc.nref, lf.src[0]);
+    (lf.src[1], lf.blend) = code_blend(s, un, n, fc.nref, lf.src[0], lf.src[1], lf.blend);
+    let mode = lf.src[0].mode;
     let dec = s.is_dec();
     let (w, h) = (n.w(), n.h());
     let mut other = 0;
     for pl in 0..3 {
         let (w, h) = if pl == 0 { (w, h) } else { (w / 2, h / 2) };
         if pl == 0 {
-            lf.tx = if fc.dirtx && tx_allowed(n) { code_tx(s, n, lf.mode, lf.tx) } else { 0 };
+            lf.tx = if fc.dirtx && tx_allowed(n) { code_tx(s, n, mode, lf.tx) } else { 0 };
         } else if pl == 1 {
-            lf.cmode = code_cmode(s, un, n, lf.mode, lf.nb[0], lf.cmode);
+            lf.cmode = code_cmode(s, un, n, mode, lf.nb[0], lf.cmode);
         }
         if dec {
             lf.q[pl] = vec![0; w.min(32) * h.min(32)];
         }
-        let rc = res_ctx(un, n, pl, lf.mode, if pl == 0 { lf.tx } else { 0 }, other);
+        let rc = res_ctx(un, n, pl, mode, if pl == 0 { lf.tx } else { 0 }, other);
         lf.nb[pl] = residual::code(s, w, h, &rc, &mut lf.q[pl]) as u8;
         other = if pl == 1 { lf.nb[1] + 1 } else { 0 };
     }
 }
 
 pub fn unit_of(n: &Node, lf: &Leaf) -> Unit {
-    Unit { coded: true, mode: lf.mode, nb: lf.nb, lw: n.lw as u8, lh: n.lh as u8, mv: lf.mv }
+    Unit { coded: true, mode: lf.src[0].mode, nb: lf.nb, lw: n.lw as u8, lh: n.lh as u8, mv: lf.src[0].mv, rf: lf.src[0].rf }
 }

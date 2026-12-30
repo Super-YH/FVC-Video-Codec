@@ -1,5 +1,5 @@
 //! 予測: 「参照元 → 変換器 → 重み付き和」。
-//!  イントラ: 参照元 = 周囲の復号済み画素。変換器 = 平均 / 距離の重み / 方向延長 (線の両端の重み付き和)
+//!  イントラ: 参照元 = 周囲の復号済み画素。変換器 = 平均 / 距離の重み / 方向延長
 //!  インター: 参照元 = 前のフレーム。変換器 = 平行移動 (1/4 画素)
 use crate::frame::{Plane, MAXV};
 use std::sync::OnceLock;
@@ -144,7 +144,7 @@ fn angular(k: usize, b: &Border, w: usize, h: usize, out: &mut [i32]) {
         (r[i.min(n)] * (1024 - f) + r[(i + 1).min(n)] * f + 512) >> 10
     };
     let hor = k <= 16;
-    let d = if hor { 8 - k as i32 } else { k as i32 - 24 }; // 正: 線の反対側の端も使える
+    let d = if hor { 8 - k as i32 } else { k as i32 - 24 };
     let (tan, cot) = (TAN[d.unsigned_abs() as usize], COT[d.unsigned_abs() as usize]);
     // 主となる辺からの距離 p (1..)、辺に沿った位置 q。横方向と縦方向は対称なので 1 つの式で扱う
     let (np, nq) = if hor { (w, h) } else { (h, w) };
@@ -155,14 +155,7 @@ fn angular(k: usize, b: &Border, w: usize, h: usize, out: &mut [i32]) {
             let v = if d == 0 {
                 r[(c + sgn * (1 + q as i32)) as usize]
             } else if d > 0 {
-                let a = get((c << 10) + sgn * (((1 + q as i32) << 10) + off));
-                // 反対側の端: もう一方の辺と交わる所
-                let o = get((c << 10) - sgn * (((1 + p as i32) << 10) + ((q as i32 + 1) * cot)).min(c << 10));
-                // 線に沿った距離の比で重み付け
-                let da = (p as i32 + 1) * tan;
-                let db = (q as i32 + 1) << 10;
-                let t = da + db;
-                ((a as i64 * db as i64 + o as i64 * da as i64 + (t / 2) as i64) / t as i64) as i32
+                get((c << 10) + sgn * (((1 + q as i32) << 10) + off))
             } else {
                 let pos = ((1 + q as i32) << 10) - off;
                 if pos >= 0 {

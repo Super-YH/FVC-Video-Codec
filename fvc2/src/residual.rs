@@ -1,6 +1,6 @@
 //! 残差: 係数をバンドに分け、各バンドをピラミッド格子 (PVQ: L1 ノルム K の整数ベクトル) として符号化する。
 //! バンドごとに K を先に送り、K 個のパルスの置き場所を文脈混合で送る。利得は K × 量子化幅で決まる。
-use crate::entropy::{Bits, Cls, Cost, Model};
+use crate::entropy::{Bits, Cls, Cost, Frozen};
 use crate::transform::{CQ, KEEP};
 use std::sync::OnceLock;
 
@@ -247,7 +247,7 @@ pub struct Quantized {
 }
 
 /// レート歪み最適化量子化。λ は歪み / ビット。
-pub fn quantize(m: &Model, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32, lambda: f32) -> Quantized {
+pub fn quantize(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32, lambda: f32) -> Quantized {
     let sf = st as f32 / (1 << CQ) as f32;
     let deq = |q: i32| dequant(q, st) as f32 / (1 << CQ) as f32;
     let inv = 1.0 / sf;
@@ -328,4 +328,15 @@ pub fn quantize(m: &Model, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32, 
         return Quantized { q, bits: zero, dist: e0, nb: 0 };
     }
     Quantized { q, bits: b, dist: d, nb }
+}
+
+/// 量子化せずに見積もる RD コスト (変換の向きの順位付け用)。
+pub fn proxy(c: &[f32], st: i32, lambda: f32) -> f32 {
+    let sf = st as f32 / (1 << CQ) as f32;
+    c.iter()
+        .map(|&x| {
+            let a = x.abs() / sf;
+            if a < 0.6 { x * x } else { (x * x).min(sf * sf / 14.0 + lambda * (5.5 + 1.6 * a.ln().max(0.0) * 1.443)) }
+        })
+        .sum()
 }

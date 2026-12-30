@@ -1,6 +1,6 @@
 //! 入力系とビットストリーム。フレーム: I / P / COPY。
 use crate::block::{Effort, Pic, Search, Tree};
-use crate::entropy::{Dec, Enc, Model, Trace, CLASSES};
+use crate::entropy::{Dec, Enc, Frozen, Model, Trace, CLASSES};
 use crate::frame::Frame;
 use crate::model::*;
 
@@ -24,13 +24,17 @@ pub struct Config {
     pub lambda: f32,
     pub chroma_weight: f32,
     pub dirtx: bool,
+    /// 学習済みフィルターを使う (フレームごとに効果を確かめて選ぶ)
+    pub filter: bool,
     /// I フレームの間隔 (0: 先頭だけ)
     pub keyint: usize,
+    /// 探索の枝を並列に評価する (結果は変わらない)
+    pub par: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 0, effort: Effort { modes: 3, bt: 2, tx: 1 }, lambda: 0.13, chroma_weight: 1.0, dirtx: true, keyint: 0 }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5 }, lambda: 0.13, chroma_weight: 1.0, dirtx: true, filter: true, keyint: 0, par: true }
     }
 }
 
@@ -66,6 +70,15 @@ pub fn seq_header(w: usize, h: usize, fps: (u32, u32)) -> Vec<u8> {
     put_uv(&mut o, fps.0 as usize);
     put_uv(&mut o, fps.1 as usize);
     o
+}
+
+/// 参照フレームの更新。I フレームで以前の参照を捨てる。
+fn push_ref(v: &mut Vec<Frame>, f: Frame, key: bool) {
+    if key {
+        v.clear();
+    }
+    v.insert(0, f);
+    v.truncate(2);
 }
 
 fn sbs(w: usize, h: usize) -> impl Iterator<Item = Node> {
@@ -118,42 +131,55 @@ fn read_tree(s: &mut Dec, pic: &mut Pic, n: &Node) -> Result<(), String> {
     Ok(())
 }
 
-/// 1 フレームの画素部分の符号化。戻り値は (データ, 復元画像, 更新後のモデル, 種類ごとのビット数)。
-pub fn encode_picture(org: &Frame, refr: Option<&Frame>, cfg: &Config, qp: i32, m: Model) -> (Vec<u8>, Frame, Model, [f64; CLASSES.len()]) {
-    let (enc, rec) = encode_core(org, refr, cfg, qp, Enc::new(m));
+/// 1 フレームの画素部分の符号化。戻り値は (データ, 復元画像, フィルターの有無, 種類ごとのビット数)。
+pub fn encode_picture(org: &Frame, refr: &[&Frame], cfg: &Config, qp: i32, m: Model) -> (Vec<u8>, Frame, bool, [f64; CLASSES.len()]) {
+    let (enc, mut rec, un) = encode_core(org, refr, cfg, qp, Enc::new(m));
+    let mut filt = false;
+    if let Some(f) = if cfg.filter { crate::filter::apply(&rec, &un, qp) } else { None } {
+        let sse = |a: &Frame| -> i64 { (0..3).map(|p| a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
+        if sse(&f) < sse(&rec) {
+            rec = f;
+            filt = true;
+        }
+    }
     let stat = enc.stat;
-    let (d, m) = enc.finish_with_model();
-    (d, rec, m, stat)
+    (enc.finish(), rec, filt, stat)
 }
 
 /// 学習用: 構文の記録と総ビット数。
 pub fn encode_trace(org: &Frame, cfg: &Config, qp: i32, m: Model) -> (Trace, f64) {
     let mut e = Enc::new(m);
     e.trace = Some(Trace::default());
-    let (e, _) = encode_core(org, None, cfg, qp, e);
+    let (e, _, _) = encode_core(org, &[], cfg, qp, e);
     (e.trace.unwrap(), e.stat.iter().sum())
 }
 
-fn encode_core(org: &Frame, refr: Option<&Frame>, cfg: &Config, qp: i32, mut enc: Enc) -> (Enc, Frame) {
+fn encode_core(org: &Frame, refr: &[&Frame], cfg: &Config, qp: i32, mut enc: Enc) -> (Enc, Frame, Units) {
     let (w, h) = (org.p[0].w, org.p[0].h);
     let cqp = (qp + cfg.cqp_off).clamp(0, 127);
     let st = crate::residual::step(qp) as f32 / 16.0;
     let lambda = cfg.lambda * st * st;
-    let mut out = Pic::new(w, h, qp, cqp, refr, cfg.dirtx);
-    let mut sp = Pic::new(w, h, qp, cqp, refr, cfg.dirtx);
+    let mut out = Pic::new(w, h, qp, cqp, refr.to_vec(), cfg.dirtx);
+    let mut sp = Pic::new(w, h, qp, cqp, refr.to_vec(), cfg.dirtx);
     for n in sbs(w, h) {
-        let snap = enc.m.clone();
-        let mut s = Search { pic: sp, org, m: &snap, lambda, wc: cfg.chroma_weight, ef: cfg.effort };
+        let snap = Frozen::new(&enc.m);
+        let mut s = Search { pic: sp, org, m: &snap, lambda, wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), par: cfg.par };
         let (_, mut t) = s.node(&n, f32::MAX).expect("search always finds a tree");
         sp = s.pic;
         write_tree(&mut enc, &mut out, &n, &mut t);
         debug_assert!(out.rec == sp.rec);
     }
-    (enc, out.rec)
+    (enc, out.rec, out.un)
 }
 
-fn frame_header(t: FrameType, qp: i32, cfg: &Config) -> Vec<u8> {
-    let mut o = vec![t as u8 | (cfg.dirtx as u8) << 2];
+/// 学習用: フィルター前の復元画像とブロック情報。
+pub fn encode_raw(org: &Frame, cfg: &Config, qp: i32, m: Model) -> (Frame, Units) {
+    let (_, r, u) = encode_core(org, &[], cfg, qp, Enc::new(m));
+    (r, u)
+}
+
+fn frame_header(t: FrameType, qp: i32, cfg: &Config, filt: bool) -> Vec<u8> {
+    let mut o = vec![t as u8 | (cfg.dirtx as u8) << 2 | (filt as u8) << 3];
     if t != FrameType::Copy {
         o.push(qp as u8);
         o.push((cfg.cqp_off.clamp(-64, 63) + 64) as u8);
@@ -166,7 +192,8 @@ pub struct Encoder {
     pub cfg: Config,
     w: usize,
     h: usize,
-    refr: Option<Frame>,
+    /// 参照フレーム (新しい順に最大 2 枚)
+    refs: Vec<Frame>,
     n: usize,
     pub stat: [f64; CLASSES.len()],
 }
@@ -179,7 +206,7 @@ pub struct Coded {
 
 impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
-        Encoder { cfg, w, h, refr: None, n: 0, stat: [0.0; CLASSES.len()] }
+        Encoder { cfg, w, h, refs: vec![], n: 0, stat: [0.0; CLASSES.len()] }
     }
 
     /// 次のフレームを符号化する (フレームの長さを付けたデータを返す)。
@@ -195,23 +222,26 @@ impl Encoder {
         } else {
             FrameType::P
         };
-        let mut body = frame_header(ty, qp, &self.cfg);
+        let mut body = vec![];
         if ty != FrameType::Copy {
-            let r = if ty == FrameType::P { self.refr.as_ref() } else { None };
-            let (d, rec, _, stat) = encode_picture(&org, r, &self.cfg, qp, Model::pretrained());
+            let r: Vec<&Frame> = if ty == FrameType::P { self.refs.iter().collect() } else { vec![] };
+            let (d, rec, filt, stat) = encode_picture(&org, &r, &self.cfg, qp, Model::pretrained());
+            body = frame_header(ty, qp, &self.cfg, filt);
             body.extend(d);
-            self.refr = Some(rec);
+            push_ref(&mut self.refs, rec, ty == FrameType::I);
             self.stat = stat;
+        } else {
+            body.push(ty as u8);
         }
         let mut data = vec![];
         put_uv(&mut data, body.len());
         data.extend(body);
-        Coded { ty, data, rec: self.refr.as_ref().unwrap().resized(self.w, self.h) }
+        Coded { ty, data, rec: self.refs[0].resized(self.w, self.h) }
     }
 
     /// 前の復元画像との差が量子化誤差の範囲に収まるブロックだけなら COPY。
     fn is_copy(&self, org: &Frame, qp: i32) -> bool {
-        let r = self.refr.as_ref().unwrap();
+        let r = &self.refs[0];
         let st = crate::residual::step(qp) as f64 / 16.0;
         let lim = (st * st / 24.0).max(1.0);
         for pl in 0..3 {
@@ -242,7 +272,8 @@ pub struct Decoder<'a> {
     pub w: usize,
     pub h: usize,
     pub fps: (u32, u32),
-    refr: Option<Frame>,
+    /// 参照フレーム (新しい順に最大 2 枚)
+    refs: Vec<Frame>,
 }
 
 impl<'a> Decoder<'a> {
@@ -256,7 +287,7 @@ impl<'a> Decoder<'a> {
         if w == 0 || h == 0 || w > 65535 || h > 65535 || w * h > 1 << 28 {
             return Err("画像の大きさが不正です".into());
         }
-        Ok(Decoder { d, p, w, h, fps, refr: None })
+        Ok(Decoder { d, p, w, h, fps, refs: vec![] })
     }
 
     pub fn next(&mut self) -> Result<Option<Frame>, String> {
@@ -273,17 +304,23 @@ impl<'a> Decoder<'a> {
             }
             let qp = b[1] as i32;
             let cqp = (qp + b[2] as i32 - 64).clamp(0, 127);
-            let r = if t & 3 == FrameType::P as u8 { Some(self.refr.as_ref().ok_or("参照フレームがありません")?) } else { None };
+            let r: Vec<&Frame> = if t & 3 == FrameType::P as u8 { self.refs.iter().collect() } else { vec![] };
+            if r.is_empty() && t & 3 == FrameType::P as u8 {
+                return Err("参照フレームがありません".into());
+            }
             let (w, h) = (pad8(self.w), pad8(self.h));
             let mut pic = Pic::new(w, h, qp, cqp, r, t & 4 != 0);
             let mut s = Dec::new(Model::pretrained(), &b[3..]);
             for n in sbs(w, h) {
                 read_tree(&mut s, &mut pic, &n)?;
             }
-            let rec = pic.rec;
-            self.refr = Some(rec);
+            let mut rec = pic.rec;
+            if t & 8 != 0 {
+                rec = crate::filter::apply(&rec, &pic.un, qp).ok_or("フィルターの係数がありません")?;
+            }
+            push_ref(&mut self.refs, rec, t & 3 == FrameType::I as u8);
         }
-        let r = self.refr.as_ref().ok_or("参照フレームがありません")?;
+        let r = self.refs.first().ok_or("参照フレームがありません")?;
         Ok(Some(r.resized(self.w, self.h)))
     }
 }

@@ -18,6 +18,9 @@ pub enum Cls {
     Inter,
     Mvd,
     Filt,
+    Blend,
+    Mode2,
+    Angle2,
 }
 
 /// 種類ごとの (文脈表の大きさの一覧, 混合器の選択数)。
@@ -35,6 +38,9 @@ pub const CLASSES: &[(&[usize], usize)] = &[
     (&[1024, 1024, 1024], 16),                // Inter
     (&[4096, 4096], 32),                      // Mvd
     (&[256, 256], 4),                         // Filt
+    (&[512, 512, 512], 8),                    // Blend
+    (&[1024, 1024], 8),                       // Mode2
+    (&[4096, 4096], 32),                      // Angle2
 ];
 const MAX_IN: usize = 7;
 
@@ -157,6 +163,8 @@ impl Model {
 
     pub fn save(&self) -> Vec<u8> {
         let mut o = vec![];
+        o.extend((self.p.len() as u32).to_le_bytes());
+        o.extend((self.w.len() as u32).to_le_bytes());
         // 観測のない項目は連長でまとめる
         let mut i = 0;
         while i < self.p.len() {
@@ -192,12 +200,18 @@ impl Model {
     }
 
     fn try_load(&mut self, b: &[u8]) -> Option<()> {
-        let (mut i, mut k) = (0usize, 0usize);
-        while i < self.p.len() {
+        // 構文要素が後から増えた場合は、先頭部分だけを読む
+        let u = |k: usize| Some(u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?) as usize);
+        let (np, nw) = (u(0)?, u(4)?);
+        if np > self.p.len() || nw > self.w.len() {
+            return None;
+        }
+        let (mut i, mut k) = (0usize, 8usize);
+        while i < np {
             let z = u16::from_le_bytes([*b.get(k)?, *b.get(k + 1)?]) as usize;
             let r = u16::from_le_bytes([*b.get(k + 2)?, *b.get(k + 3)?]) as usize;
             k += 4;
-            if z + r == 0 || i + z + r > self.p.len() {
+            if z + r == 0 || i + z + r > np {
                 return None;
             }
             i += z;
@@ -208,7 +222,7 @@ impl Model {
                 i += 1;
             }
         }
-        for w in &mut self.w {
+        for w in &mut self.w[..nw] {
             let v = i32::from_le_bytes([0, *b.get(k)?, *b.get(k + 1)?, *b.get(k + 2)?]) >> 8;
             *w = v << 4;
             k += 3;
@@ -375,16 +389,47 @@ fn cost_of(p: u32, v: u32) -> f32 {
     tab().bits[(q >> 4).min(4095) as usize]
 }
 
+/// 探索用に固定したモデル。ロジットを表引き済みにして高速に評価する。
+pub struct Frozen {
+    sv: Vec<i32>,
+    w: Vec<i32>,
+    base: Vec<([usize; MAX_IN], usize)>,
+    /// logit + 2048 -> 値 1 / 値 0 のビット数
+    bits: Vec<[f32; 2]>,
+}
+
+impl Frozen {
+    pub fn new(m: &Model) -> Self {
+        let t = tab();
+        Frozen {
+            sv: m.p.iter().zip(&m.n).map(|(&p, &n)| t.stretch[(p >> 4) as usize] as i32 * t.conf[n as usize]).collect(),
+            w: m.w.clone(),
+            base: m.base.clone(),
+            bits: t.squash.iter().map(|&p| [cost_of(p as u32, 0), cost_of(p as u32, 1)]).collect(),
+        }
+    }
+    #[inline]
+    fn cost(&self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> f32 {
+        let (b, wb) = &self.base[cls as usize];
+        let w = &self.w[wb + sel as usize * MAX_IN..][..MAX_IN];
+        let mut s = 0i64;
+        for ((&c, b), w) in ctx.iter().zip(b).zip(w) {
+            s += self.sv[b + c as usize] as i64 * *w as i64;
+        }
+        self.bits[(((s >> 24) as i32).clamp(-2047, 2047) + 2048) as usize & 4095][(v & 1) as usize]
+    }
+}
+
 /// 符号量の推定 (モデルは更新しない)。
 pub struct Cost<'a> {
-    pub m: &'a Model,
+    pub m: &'a Frozen,
     pub c: f32,
 }
 
 impl Bits for Cost<'_> {
     #[inline]
     fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32 {
-        self.c += cost_of(self.m.prob(cls, ctx, sel), v);
+        self.c += self.m.cost(cls, ctx, sel, v);
         v
     }
 }
@@ -419,5 +464,5 @@ impl Model {
 }
 
 const ALL: [Cls; CLASSES.len()] = [
-    Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt,
+    Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt, Cls::Blend, Cls::Mode2, Cls::Angle2,
 ];

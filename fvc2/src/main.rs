@@ -17,13 +17,14 @@ const USAGE: &str = "使い方:
   --cqp N          色差の量子化の差
   --lambda X       λ の係数
   --no-dirtx       方向走査 DCT を使わない
+  --no-filter      学習済みフィルターを使わない
   --quiet          統計を出さない";
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn effort(k: usize) -> fvc2::block::Effort {
     use fvc2::block::Effort as E;
-    [E { modes: 2, bt: 0, tx: 0 }, E { modes: 3, bt: 2, tx: 1 }, E { modes: 6, bt: 3, tx: 2 }, E { modes: 12, bt: 3, tx: 12 }][k.min(3)]
+    [E { modes: 2, bt: 0, tx: 0, blend: 0 }, E { modes: 3, bt: 2, tx: 1, blend: 5 }, E { modes: 6, bt: 3, tx: 2, blend: 8 }, E { modes: 12, bt: 3, tx: 12, blend: 12 }][k.min(3)]
 }
 
 fn main() {
@@ -39,8 +40,43 @@ fn run() -> R<()> {
         Some("enc") if a.len() >= 3 => enc(&a[1], &a[2], &a[3..]),
         Some("dec") if a.len() == 3 => dec(&a[1], &a[2]),
         Some("train") if a.len() >= 3 => train(&a[1], &a[2..]),
+        Some("dump") if a.len() >= 3 => dump(&a[1], &a[2..]),
         _ => Err(USAGE.into()),
     }
+}
+
+/// フィルターの学習用: (大きさ, qp, 原画, 復元画像, ブロック境界) を書き出す。
+fn dump(out: &str, a: &[String]) -> R<()> {
+    let o = opts(a)?;
+    let qps: Vec<i32> = std::env::var("FVC2_QPS")?.split(',').map(|v| v.parse().unwrap()).collect();
+    let jobs: Vec<(&String, i32)> = o.pos.iter().flat_map(|p| qps.iter().map(move |&q| (p, q))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let w = std::sync::Mutex::new(BufWriter::new(File::create(out)?));
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            s.spawn(|| loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(p, q)) = jobs.get(k) else { break };
+                let f = rgb_to_frame(&read_ppm(BufReader::new(File::open(p).unwrap())).unwrap());
+                let f = f.resized(f.p[0].w / 8 * 8, f.p[0].h / 8 * 8);
+                let mut cfg = o.cfg.clone();
+                cfg.par = false;
+                let (rec, un) = encode_raw(&f, &cfg, q, Model::pretrained());
+                let mut b: Vec<u8> = vec![];
+                for v in [f.p[0].w as i32, f.p[0].h as i32, q] {
+                    b.extend(v.to_le_bytes());
+                }
+                for g in [&f, &rec] {
+                    for p in &g.p {
+                        b.extend(p.v.iter().flat_map(|v| v.to_le_bytes()));
+                    }
+                }
+                b.extend(un.v.iter().flat_map(|u| [u.lw, u.lh, u.nb[0], u.mode]));
+                w.lock().unwrap().write_all(&b).unwrap();
+            });
+        }
+    });
+    Ok(())
 }
 
 struct Opt {
@@ -66,6 +102,8 @@ fn opts(a: &[String]) -> R<Opt> {
             "--lambda" => o.cfg.lambda = v()?.parse()?,
             "--cw" => o.cfg.chroma_weight = v()?.parse()?,
             "--no-dirtx" => o.cfg.dirtx = false,
+            "--blend" => o.cfg.effort.blend = v()?.parse()?,
+            "--no-filter" => o.cfg.filter = false,
             "--quiet" => o.quiet = true,
             s if s.starts_with('-') => return Err(format!("不明なオプション {s}\n{USAGE}").into()),
             s => o.pos.push(s.to_string()),
@@ -119,7 +157,7 @@ fn enc(i: &str, out: &str, rest: &[String]) -> R<()> {
         psnr_rgb(&rgb, &frame_to_rgb(&rec)), t0.elapsed().as_secs_f64()
     );
     if let (Some(s), false) = (stat, o.quiet) {
-        let n = [Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt];
+        let n = [Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt, Cls::Blend, Cls::Mode2, Cls::Angle2];
         println!("  内訳 [B]: {}", n.iter().map(|c| format!("{c:?} {:.0}", s[*c as usize] / 8.0)).collect::<Vec<_>>().join("  "));
     }
     Ok(())
