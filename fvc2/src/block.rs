@@ -4,7 +4,7 @@ use std::hash::Hasher;
 use crate::entropy::{Cost, Frozen};
 use crate::frame::{Frame, Plane, MAXV};
 use crate::model::*;
-use crate::predict::{self, MODE_INTER, NMODE};
+use crate::predict::{self, RefPic, MODE_INTER, NMODE};
 use crate::residual::{self, dequant, quantize, step};
 use crate::transform;
 
@@ -12,18 +12,18 @@ use crate::transform;
 pub struct Pic<'a> {
     pub rec: Frame,
     pub un: Units,
-    pub refr: Vec<&'a Frame>,
+    pub refr: Vec<&'a RefPic>,
     pub qp: i32,
     pub cqp: i32,
     pub fc: FrameCtx,
 }
 
 impl<'a> Pic<'a> {
-    pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a Frame>, dirtx: bool) -> Self {
+    pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a RefPic>, dirtx: bool) -> Self {
         let nref = refr.len();
         Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx } }
     }
-    fn step(&self, pl: usize) -> i32 {
+    pub fn step(&self, pl: usize) -> i32 {
         step(if pl == 0 { self.qp } else { self.cqp })
     }
 
@@ -127,7 +127,7 @@ impl<'a> Pic<'a> {
 }
 
 /// a = (w a + (8 - w) b) / 8
-fn mix(a: &mut [i32], b: &[i32], blend: u8) {
+pub fn mix(a: &mut [i32], b: &[i32], blend: u8) {
     let w = WEIGHT[blend as usize];
     for (a, b) in a.iter_mut().zip(b) {
         *a = (w * *a + (8 - w) * b + 4) >> 3;
@@ -150,6 +150,8 @@ pub struct Effort {
     pub blend: usize,
     /// 方向走査 DCT を試すモードの数
     pub tx: usize,
+    /// 動画用の速いイントラ決定 (方向は粗から密へ降下、量子化は丸めだけ)
+    pub fast: bool,
 }
 
 pub struct Search<'a, 'b> {
@@ -245,16 +247,14 @@ impl Search<'_, '_> {
         s as f32 / 8.0
     }
 
-    fn src_bits(&self, n: &Node, src: Src) -> f32 {
+    fn pred_bits(&self, n: &Node, src: [Src; 2], blend: u8) -> f32 {
         let mut s = Cost { m: self.m, c: 0.0 };
-        code_src(&mut s, &self.pic.un, n, self.pic.fc.nref, src);
+        code_pred(&mut s, &self.pic.un, n, self.pic.fc.nref, src, blend);
         s.c
     }
 
-    fn blend_bits(&self, n: &Node, a: Src, b: Src, blend: u8) -> f32 {
-        let mut s = Cost { m: self.m, c: 0.0 };
-        code_blend(&mut s, &self.pic.un, n, self.pic.fc.nref, a, b, blend);
-        s.c
+    fn src_bits(&self, n: &Node, src: Src) -> f32 {
+        self.pred_bits(n, [src, Src::default()], 0)
     }
 
     /// 動き推定: 近傍の動きから始め、1 画素の降下 → 1/4 画素の降下。
@@ -277,8 +277,10 @@ impl Search<'_, '_> {
         };
         let mut cand = vec![(0, 0)];
         for (a, b) in [(x - 1, y), (x, y - 1), (x - 1, y + n.h() as i32 - 1), (x + n.w() as i32 - 1, y - 1), (x + n.w() as i32, y - 1), (x - 1, y - 1)] {
-            if let Some(u) = self.pic.un.get(a, b).filter(|u| u.mode == MODE_INTER && u.rf == rf) {
-                cand.push((u.mv.0 as i32, u.mv.1 as i32));
+            if let Some(u) = self.pic.un.get(a, b).filter(|u| u.mode == MODE_INTER) {
+                for s in u.src.iter().filter(|s| s.mode == MODE_INTER && s.rf == rf) {
+                    cand.push((s.mv.0 as i32, s.mv.1 as i32));
+                }
             }
         }
         cand.sort();
@@ -320,8 +322,10 @@ impl Search<'_, '_> {
         let (x, y, w, h) = (n.x as i32, n.y as i32, n.w() as i32, n.h() as i32);
         for (a, b) in [(x - 1, y), (x - 1, y + h - 1), (x, y - 1), (x + w - 1, y - 1), (x + w, y - 1), (x - 1, y - 1), (x - 1, y + h)] {
             if let Some(u) = self.pic.un.get(a, b) {
-                k.write(&[1, u.mode, u.rf, u.nb[0], u.nb[1], u.nb[2], u.lw, u.lh]);
-                k.write_i32(u.mv.0 as i32 | (u.mv.1 as i32) << 16);
+                k.write(&[1, u.mode, u.src[0].rf, u.src[1].mode, u.src[1].rf, u.blend, u.nb[0], u.nb[1], u.nb[2], u.lw, u.lh]);
+                for s in &u.src {
+                    k.write_i32(s.mv.0 as i32 | (s.mv.1 as i32) << 16);
+                }
             } else {
                 k.write_u8(0);
             }
@@ -344,6 +348,9 @@ impl Search<'_, '_> {
 
     /// 葉として最良の符号化を求め、復元した状態にする。
     fn leaf_eval(&mut self, n: &Node) -> (f32, Leaf) {
+        if self.ef.fast {
+            return self.leaf_fast(n);
+        }
         let (w, h) = (n.w(), n.h());
         let bd = self.pic.border(0, n);
         let lam = self.lambda;
@@ -396,14 +403,9 @@ impl Search<'_, '_> {
                 mix(&mut p, &cb.p, blend);
                 self.residual(0, n, &p, &mut res);
                 let (sa, sb) = (ca.src[0], cb.src[0]);
-                let bits = ca.bits + self.blend_bits(n, sa, sb, blend);
+                let bits = self.pred_bits(n, [sa, sb], blend);
                 mixed.push(Cand { j: Self::satd(&res, w, h) + sl * bits, src: [sa, sb], blend, p, bits });
             }
-        }
-        for c in &mut cand {
-            let b = self.blend_bits(n, c.src[0], Src::default(), 0);
-            c.bits += b;
-            c.j += sl * b;
         }
         mixed.sort_by(|a, b| a.j.total_cmp(&b.j));
         mixed.truncate(self.ef.modes.div_ceil(2));
@@ -491,6 +493,100 @@ impl Search<'_, '_> {
         (j, lf)
     }
 
+    /// 速いイントラ決定。
+    pub fn leaf_fast(&mut self, n: &Node) -> (f32, Leaf) {
+        const ROUND: f32 = 0.36;
+        let (w, h) = (n.w(), n.h());
+        let lam = self.lambda;
+        let sl = lam.sqrt() * 0.9;
+        let bd = self.pic.border(0, n);
+        let mut res = vec![];
+        let mut p = vec![];
+        let mut best: (f32, u8, Vec<i32>) = (f32::MAX, 0, vec![]);
+        let mut test = |mode: u8, best: &mut (f32, u8, Vec<i32>)| {
+            predict::intra(mode as usize, &bd, w, h, &mut p);
+            self.residual(0, n, &p, &mut res);
+            let j = Self::satd(&res, w, h) + sl * self.src_bits(n, Src { mode, ..Src::default() });
+            if j < best.0 {
+                *best = (j, mode, p.clone());
+            }
+        };
+        test(0, &mut best);
+        if bd.any {
+            for m in [1, 2, 11, 27, 19, 7, 15, 23, 31] {
+                test(m, &mut best);
+            }
+            if best.1 >= 3 {
+                for d in [2, 1] {
+                    let c = best.1;
+                    for m in [c.saturating_sub(d).max(3), (c + d).min(35)] {
+                        test(m, &mut best);
+                    }
+                }
+            }
+        }
+        let (_, mode, pred) = best;
+        let mut lf = Leaf { src: [Src { mode, ..Src::default() }, Src::default()], ..Leaf::default() };
+        let mut bits = self.src_bits(n, lf.src[0]);
+        let mut c = vec![];
+        let e = self.residual(0, n, &pred, &mut res);
+        transform::forward(0, w, h, &res, &mut c);
+        let ec: f32 = c.iter().map(|x| x * x).sum();
+        let rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
+        let q = residual::quantize_fast(self.m, w, h, &rc, &c, self.pic.step(0), lam, ROUND);
+        let mut dist = (e - ec).max(0.0) + q.dist;
+        bits += q.bits;
+        lf.nb[0] = q.nb as u8;
+        lf.q[0] = q.q;
+        self.pic.put(0, n, &pred, &lf.q[0], 0, lf.nb[0]);
+        // 色差: 輝度誘導か輝度と同じモードか
+        let mut bc = (f32::MAX, 0, [vec![], vec![]]);
+        for cm in 0..2u8 {
+            let mut ps = [vec![], vec![]];
+            let mut e = 0.0;
+            for pl in 1..3 {
+                self.pic.chroma_pred(n, &lf, cm, pl, &mut ps[pl - 1]);
+                e += self.residual(pl, n, &ps[pl - 1], &mut res);
+            }
+            if e < bc.0 {
+                bc = (e, cm, ps);
+            }
+        }
+        lf.cmode = bc.1;
+        let mut other = 0;
+        for pl in 1..3 {
+            let e = self.residual(pl, n, &bc.2[pl - 1], &mut res);
+            transform::forward(0, w / 2, h / 2, &res, &mut c);
+            let ec: f32 = c.iter().map(|x| x * x).sum();
+            let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
+            let q = residual::quantize_fast(self.m, w / 2, h / 2, &rc, &c, self.pic.step(pl), lam, ROUND);
+            dist += (e - ec).max(0.0) + q.dist;
+            bits += q.bits;
+            other = q.nb as u8 + 1;
+            lf.nb[pl] = q.nb as u8;
+            lf.q[pl] = q.q;
+            self.pic.put(pl, n, &bc.2[pl - 1], &lf.q[pl], 0, lf.nb[pl]);
+        }
+        self.pic.un.fill(n.x, n.y, w, h, unit_of(n, &lf));
+        (dist + lam * bits, lf)
+    }
+
+    /// 高速経路の仕上げ: 符号化順にたどり、イントラの葉を周囲の復元画素から求める。
+    pub fn finish_intra(&mut self, n: &Node, t: &mut Tree) {
+        if n.x >= self.pic.un.w * 8 || n.y >= self.pic.un.h * 8 {
+            return;
+        }
+        match t {
+            Tree::Leaf(lf) if lf.src[0].mode == MODE_INTER => self.pic.un.fill(n.x, n.y, n.w(), n.h(), unit_of(n, lf)),
+            Tree::Leaf(lf) => *lf = self.leaf_fast(n).1,
+            Tree::Split(s, v) => {
+                for (c, t) in n.children(*s).iter().zip(v) {
+                    self.finish_intra(c, t);
+                }
+            }
+        }
+    }
+
     fn split_bits(&self, n: &Node, sp: Split) -> f32 {
         let mut s = Cost { m: self.m, c: 0.0 };
         code_split(&mut s, &self.pic.un, n, sp);
@@ -510,10 +606,10 @@ impl Search<'_, '_> {
         let mut lim = limit;
         let bits: Vec<f32> = [Split::None, Split::Quad, Split::Hor, Split::Ver].iter().map(|&s| if forced || !n.allow(s) { 0.0 } else { self.split_bits(n, s) }).collect();
         let mut simple = false;
-        if !forced {
+        if !forced && !(self.ef.fast && n.lw > 6) {
             let (j, lf) = self.leaf(n);
             let j = j + bits[0];
-            simple = lf.nb[0] == 0 && lf.nb[1] == 0 && lf.nb[2] == 0 && n.lw + n.lh <= 8;
+            simple = lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5);
             if j < lim {
                 lim = j;
                 bs = Some(self.save(n));
@@ -522,7 +618,7 @@ impl Search<'_, '_> {
             self.restore(n, &clean);
         }
         let sps: Vec<(usize, Split)> = [Split::Hor, Split::Ver, Split::Quad].into_iter().enumerate().filter(|&(_, sp)| !(!n.allow(sp) || (forced && sp != Split::Quad) || (sp != Split::Quad && n.bt >= self.ef.bt) || simple)).collect();
-        if self.par && n.lw.max(n.lh) >= 5 && n.lw.max(n.lh) <= 6 && sps.len() > 1 {
+        if self.par && !self.ef.fast && n.lw.max(n.lh) >= 5 && n.lw.max(n.lh) <= 6 && sps.len() > 1 {
             // 分割の枝を並列に評価する
             let me = &*self;
             let r: Vec<_> = std::thread::scope(|sc| {

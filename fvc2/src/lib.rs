@@ -3,9 +3,11 @@
 pub mod block;
 pub mod codec;
 pub mod entropy;
+pub mod fast;
 pub mod filter;
 pub mod frame;
 pub mod model;
 pub mod predict;
+pub mod prof;
 pub mod residual;
 pub mod transform;

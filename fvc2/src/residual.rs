@@ -340,3 +340,35 @@ pub fn proxy(c: &[f32], st: i32, lambda: f32) -> f32 {
         })
         .sum()
 }
+
+/// 丸めだけの速い量子化 (符号量は 1 回だけ数える)。
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_fast(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32, lambda: f32, round: f32) -> Quantized {
+    let sf = st as f32 / (1 << CQ) as f32;
+    let e0: f32 = c.iter().map(|x| x * x).sum();
+    let mut q = vec![0i32; c.len()];
+    let mut dist = e0;
+    let mut any = false;
+    for (q, &x) in q.iter_mut().zip(c) {
+        let v = (x.abs() / sf + round) as i32;
+        if v != 0 {
+            *q = if x < 0.0 { -v } else { v };
+            dist += (x.abs() - dequant(v, st) as f32 / 16.0).powi(2) - x * x;
+            any = true;
+        }
+    }
+    let cost = |q: &mut [i32]| {
+        let mut s = Cost { m, c: 0.0 };
+        let nb = code(&mut s, w, h, rc, q);
+        (s.c, nb)
+    };
+    if any {
+        let (bits, nb) = cost(&mut q);
+        if dist + lambda * bits < e0 + lambda {
+            return Quantized { q, bits, dist, nb };
+        }
+        q.fill(0);
+    }
+    let (bits, _) = cost(&mut q);
+    Quantized { q, bits, dist: e0, nb: 0 }
+}

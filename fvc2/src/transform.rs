@@ -54,8 +54,6 @@ fn shear(dir: usize, w: usize, h: usize, x: usize, y: usize) -> usize {
 
 /// 順変換。`out` は kw*kh (行 = 縦周波数)。
 pub fn forward(dir: usize, w: usize, h: usize, res: &[i32], out: &mut Vec<f32>) {
-    let (kw, kh) = (w.min(KEEP), h.min(KEEP));
-    let (mw, mh) = (mat(w), mat(h));
     let src: Vec<f32> = if dir == 0 {
         res.iter().map(|&v| v as f32).collect()
     } else {
@@ -67,42 +65,71 @@ pub fn forward(dir: usize, w: usize, h: usize, res: &[i32], out: &mut Vec<f32>) 
         }
         t
     };
-    let mut tmp = vec![0f32; w * kh];
+    forward2(w, h, &src, &mat(w).f, &mat(h).f, out);
+}
+
+crate::predict::simd! {
+pub fn forward2(w: usize, h: usize, src: &[f32], mw: &[f32], mh: &[f32], out: &mut Vec<f32>) {
+    let (kw, kh) = (w.min(KEEP), h.min(KEEP));
+    out.clear();
+    let mut r = [0f32; 256];
+    let r = &mut r[..w];
     for v in 0..kh {
-        let r = &mut tmp[v * w..(v + 1) * w];
+        r.fill(0.0);
         for y in 0..h {
-            let c = mh.f[v * h + y];
+            let c = mh[v * h + y];
             for (a, b) in r.iter_mut().zip(&src[y * w..(y + 1) * w]) {
                 *a += c * b;
             }
         }
-    }
-    out.clear();
-    for v in 0..kh {
-        let r = &tmp[v * w..(v + 1) * w];
         for u in 0..kw {
-            let m = &mw.f[u * w..(u + 1) * w];
+            let m = &mw[u * w..(u + 1) * w];
+            if w == 4 {
+                out.push(r[0] * m[0] + r[1] * m[1] + r[2] * m[2] + r[3] * m[3]);
+                continue;
+            }
             let mut acc = [0f32; 8];
             for (a, b) in r.chunks_exact(8).zip(m.chunks_exact(8)) {
                 for i in 0..8 {
                     acc[i] += a[i] * b[i];
                 }
             }
-            let mut s: f32 = acc.iter().sum();
-            for i in r.len() / 8 * 8..r.len() {
-                s += r[i] * m[i];
-            }
-            out.push(s);
+            out.push(acc.iter().sum());
         }
     }
+}
 }
 
 /// 逆変換 (整数)。`c` は kw*kh の係数 (小数 `CQ` ビット)、結果は残差 w*h。
 pub fn inverse(dir: usize, w: usize, h: usize, c: &[i32], out: &mut Vec<i32>) {
+    let sum: u64 = c.iter().map(|v| v.unsigned_abs() as u64).sum();
+    // 小さい値だけなら 32 ビットで桁あふれしない。どちらの経路でも結果は同じ
+    if sum < 1 << 15 {
+        inverse32(w, h, c, &mat(w).i, &mat(h).i, out);
+    } else {
+        inverse64(w, h, c, &mat(w).i, &mat(h).i, out);
+    }
+    if dir != 0 {
+        let t = out.clone();
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = t[shear(dir, w, h, x, y)];
+            }
+        }
+    }
+}
+
+crate::predict::simd! {
+pub fn inverse32(w: usize, h: usize, c: &[i32], mw: &[i32], mh: &[i32], out: &mut Vec<i32>) {
+    type T = i32;
     let (kw, kh) = (w.min(KEEP), h.min(KEEP));
-    let (mw, mh) = (mat(w), mat(h));
-    let mut acc = vec![0i64; w * h];
-    let mut row = vec![0i64; w];
+    let mut row = [0 as T; 256];
+    let mut acc = [0 as T; 256];
+    let (row, acc) = (&mut row[..w], &mut acc[..w]);
+    // 行ごとの逆変換 (0 の行は飛ばす)
+    let mut tmp: Vec<T> = Vec::with_capacity(w * kh);
+    let mut vs = [0usize; KEEP];
+    let mut nv = 0;
     for v in 0..kh {
         let cr = &c[v * kw..(v + 1) * kw];
         if cr.iter().all(|&x| x == 0) {
@@ -111,33 +138,71 @@ pub fn inverse(dir: usize, w: usize, h: usize, c: &[i32], out: &mut Vec<i32>) {
         row.fill(0);
         for (u, &q) in cr.iter().enumerate() {
             if q != 0 {
-                for (a, b) in row.iter_mut().zip(&mw.i[u * w..(u + 1) * w]) {
-                    *a += q as i64 * *b as i64;
+                for (a, b) in row.iter_mut().zip(&mw[u * w..(u + 1) * w]) {
+                    *a += q as T * *b as T;
                 }
             }
         }
-        for a in &mut row {
-            *a = (*a + (1 << 9)) >> 10; // 小数 CQ + 4 ビット
-        }
-        for y in 0..h {
-            let m = mh.i[v * h + y] as i64;
-            for (a, b) in acc[y * w..(y + 1) * w].iter_mut().zip(&row) {
+        tmp.extend(row.iter().map(|a| (*a + (1 << 12)) >> 13)); // 小数 CQ + 1 ビット
+        vs[nv] = v;
+        nv += 1;
+    }
+    let sh = 14 + CQ + 1;
+    out.clear();
+    for y in 0..h {
+        acc.fill(1 << (sh - 1));
+        for (t, &v) in tmp.chunks_exact(w).zip(&vs[..nv]) {
+            let m = mh[v * h + y] as T;
+            for (a, b) in acc.iter_mut().zip(t) {
                 *a += m * b;
             }
         }
+        out.extend(acc.iter().map(|&a| (a >> sh) as i32));
     }
-    let sh = 14 + CQ + 4;
-    let r = 1i64 << (sh - 1);
-    out.clear();
-    if dir == 0 {
-        out.extend(acc.iter().map(|&a| ((a + r) >> sh) as i32));
-    } else {
-        for y in 0..h {
-            for x in 0..w {
-                out.push(((acc[shear(dir, w, h, x, y)] + r) >> sh) as i32);
+}
+}
+
+crate::predict::simd! {
+pub fn inverse64(w: usize, h: usize, c: &[i32], mw: &[i32], mh: &[i32], out: &mut Vec<i32>) {
+    type T = i64;
+    let (kw, kh) = (w.min(KEEP), h.min(KEEP));
+    let mut row = [0 as T; 256];
+    let mut acc = [0 as T; 256];
+    let (row, acc) = (&mut row[..w], &mut acc[..w]);
+    // 行ごとの逆変換 (0 の行は飛ばす)
+    let mut tmp: Vec<T> = Vec::with_capacity(w * kh);
+    let mut vs = [0usize; KEEP];
+    let mut nv = 0;
+    for v in 0..kh {
+        let cr = &c[v * kw..(v + 1) * kw];
+        if cr.iter().all(|&x| x == 0) {
+            continue;
+        }
+        row.fill(0);
+        for (u, &q) in cr.iter().enumerate() {
+            if q != 0 {
+                for (a, b) in row.iter_mut().zip(&mw[u * w..(u + 1) * w]) {
+                    *a += q as T * *b as T;
+                }
             }
         }
+        tmp.extend(row.iter().map(|a| (*a + (1 << 12)) >> 13)); // 小数 CQ + 1 ビット
+        vs[nv] = v;
+        nv += 1;
     }
+    let sh = 14 + CQ + 1;
+    out.clear();
+    for y in 0..h {
+        acc.fill(1 << (sh - 1));
+        for (t, &v) in tmp.chunks_exact(w).zip(&vs[..nv]) {
+            let m = mh[v * h + y] as T;
+            for (a, b) in acc.iter_mut().zip(t) {
+                *a += m * b;
+            }
+        }
+        out.extend(acc.iter().map(|&a| (a >> sh) as i32));
+    }
+}
 }
 
 #[cfg(test)]
@@ -154,6 +219,13 @@ mod tests {
                 assert!((e - 1.0).abs() < 1e-3);
                 let q: Vec<i32> = c.iter().map(|x| (x * 16.0).round() as i32).collect();
                 inverse(d, w, h, &q, &mut o);
+                if w * h <= 256 {
+                    let (mut a, mut b) = (vec![], vec![]);
+                    let s: Vec<i32> = q.iter().map(|v| v / 8).collect();
+                    inverse32(w, h, &s, &mat(w).i, &mat(h).i, &mut a);
+                    inverse64(w, h, &s, &mat(w).i, &mat(h).i, &mut b);
+                    assert_eq!(a, b);
+                }
                 assert!(r.iter().zip(&o).all(|(a, b)| (a - b).abs() <= 1), "{w}x{h} dir {d}");
             }
         }

@@ -153,7 +153,7 @@ pub fn read_ppm(mut r: impl Read) -> io::Result<Rgb> {
     let mut b = vec![];
     r.read_to_end(&mut b)?;
     if !b.starts_with(b"P6") {
-        return Err(bad("P6 形式の PPM ではありません"));
+        return Err(bad("not a P6 PPM file"));
     }
     let mut i = 2;
     let mut n = [0usize; 3];
@@ -173,7 +173,7 @@ pub fn read_ppm(mut r: impl Read) -> io::Result<Rgb> {
     i += 1;
     let [w, h, m] = n;
     if w == 0 || h == 0 || m != 255 || w > 65535 || h > 65535 || b.len() < i + w * h * 3 {
-        return Err(bad("PPM の大きさか階調に対応していません"));
+        return Err(bad("unsupported PPM size or depth"));
     }
     Ok(Rgb { w, h, d: b[i..i + w * h * 3].to_vec() })
 }
@@ -195,7 +195,7 @@ impl<R: BufRead> Y4m<R> {
         let mut l = String::new();
         r.read_line(&mut l)?;
         if !l.starts_with("YUV4MPEG2") {
-            return Err(bad("Y4M ではありません"));
+            return Err(bad("not a Y4M file"));
         }
         let (mut w, mut h, mut fps) = (0, 0, (30, 1));
         for t in l.trim_end().split(' ').skip(1) {
@@ -208,12 +208,12 @@ impl<R: BufRead> Y4m<R> {
                         fps = (a.parse().unwrap_or(30), b.parse().unwrap_or(1));
                     }
                 }
-                "C" if !v.starts_with("420") || v.contains("p1") => return Err(bad("8 ビット 4:2:0 の Y4M だけに対応しています")),
+                "C" if !v.starts_with("420") || v.contains("p1") => return Err(bad("only 8-bit 4:2:0 Y4M is supported")),
                 _ => {}
             }
         }
         if w == 0 || h == 0 || w > 65535 || h > 65535 {
-            return Err(bad("Y4M の大きさが不正です"));
+            return Err(bad("invalid Y4M size"));
         }
         Ok(Y4m { r, w, h, fps })
     }
@@ -227,6 +227,27 @@ impl<R: BufRead> Y4m<R> {
         self.r.read_exact(&mut b)?;
         Ok(Frame::from_yuv420(self.w, self.h, &b))
     }
+}
+
+/// 8 ビットに丸めた 2 乗誤差の和。b は a より大きくてよい (左上を比べる)。
+pub fn sse8(a: &Plane, b: &Plane) -> f64 {
+    let mut s = 0u64;
+    for y in 0..a.h {
+        let r: u32 = a.v[y * a.w..(y + 1) * a.w]
+            .iter()
+            .zip(&b.v[y * b.w..y * b.w + a.w])
+            .map(|(&x, &y)| {
+                let d = ((x as i32 + 2) >> 2).min(255) - ((y as i32 + 2) >> 2).min(255);
+                (d * d) as u32
+            })
+            .sum();
+        s += r as u64;
+    }
+    s as f64
+}
+
+pub fn psnr(sse: f64, n: f64) -> f64 {
+    if sse == 0.0 { 99.0 } else { 10.0 * (65025.0 * n / sse).log10() }
 }
 
 pub fn psnr8(a: &Plane, b: &Plane) -> f64 {

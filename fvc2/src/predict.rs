@@ -214,41 +214,271 @@ pub fn luma_guided(yb: &[i32], cb: &[i32], yl: &[i32], out: &mut Vec<i32>) {
 }
 
 const LZ: [[i32; 6]; 4] = [[0, 0, 64, 0, 0, 0], [2, -9, 57, 18, -5, 1], [2, -10, 40, 40, -10, 2], [1, -5, 18, 57, -9, 2]];
+/// Keys の 3 次畳み込み (a = -1/2)、1/8 画素、係数の和 128
+const KEYS: [[i32; 4]; 8] = [
+    [0, 128, 0, 0],
+    [-6, 123, 12, -1],
+    [-9, 111, 29, -3],
+    [-9, 93, 50, -6],
+    [-8, 72, 72, -8],
+    [-6, 50, 93, -9],
+    [-3, 29, 111, -9],
+    [-1, 12, 123, -6],
+];
 
-/// 平行移動 (輝度 1/4 画素、色差は 1/8 画素を双線形)。画面の外は端の値。
-pub fn motion(r: &Plane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), chroma: bool, out: &mut Vec<i32>) {
-    out.clear();
-    if chroma {
-        let (fx, fy) = (mv.0 & 7, mv.1 & 7);
-        let (bx, by) = (x as i32 + (mv.0 >> 3), y as i32 + (mv.1 >> 3));
-        for j in 0..h as i32 {
-            for i in 0..w as i32 {
-                let g = |a, b| r.clamped(bx + i + a, by + j + b);
-                out.push(((8 - fy) * ((8 - fx) * g(0, 0) + fx * g(1, 0)) + fy * ((8 - fx) * g(0, 1) + fx * g(1, 1)) + 32) >> 6);
+/// 参照画像の外側に持つ余白 (輝度の画素数)。
+pub const PAD: usize = 80;
+
+/// 端の値で余白を付けた参照画像。
+#[derive(Clone)]
+pub struct RefPlane {
+    pub s: usize,
+    pub m: usize,
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<i16>,
+}
+
+impl RefPlane {
+    pub fn new(p: &Plane, m: usize) -> Self {
+        let s = p.w + 2 * m;
+        let mut v = Vec::with_capacity(s * (p.h + 2 * m));
+        for y in 0..p.h + 2 * m {
+            let yy = y.saturating_sub(m).min(p.h - 1);
+            let r = &p.v[yy * p.w..(yy + 1) * p.w];
+            v.extend(std::iter::repeat_n(r[0], m));
+            v.extend_from_slice(r);
+            v.extend(std::iter::repeat_n(r[p.w - 1], m));
+        }
+        RefPlane { s, m, w: p.w, h: p.h, v }
+    }
+    /// 余白の中に収まるように位置を制限した、(x, y) から始まる並びの先頭。
+    #[inline]
+    pub fn off(&self, x: i32, y: i32, w: usize, h: usize) -> usize {
+        // 補間の分として 3 画素を残す
+        let lim = |v: i32, n: usize, b: usize| (v + self.m as i32).clamp(3, (n + 2 * self.m - b) as i32 - 4) as usize;
+        lim(y, self.h, h) * self.s + lim(x, self.w, w)
+    }
+}
+
+#[derive(Clone)]
+pub struct RefPic {
+    pub p: [RefPlane; 3],
+}
+
+impl RefPic {
+    /// 参照されないフレーム用。
+    pub fn empty() -> Self {
+        RefPic { p: std::array::from_fn(|_| RefPlane { s: 0, m: 0, w: 0, h: 0, v: vec![] }) }
+    }
+    pub fn new(f: &crate::frame::Frame) -> Self {
+        let m = PAD;
+        std::thread::scope(|s| {
+            let c = [1, 2].map(|i| s.spawn(move || RefPlane::new(&f.p[i], m / 2)));
+            let y = RefPlane::new(&f.p[0], m);
+            let [u, v] = c.map(|t| t.join().unwrap());
+            RefPic { p: [y, u, v] }
+        })
+    }
+}
+
+/// 同じ関数を AVX2 用にも作り、実行時に選ぶ (整数演算なので結果は同じ)。
+macro_rules! simd {
+    ($(#[$m:meta])* pub fn $name:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $b:block) => {
+        $(#[$m])*
+        #[allow(clippy::too_many_arguments)]
+        #[inline]
+        pub fn $name($($a: $t),*) $(-> $r)? {
+            #[inline(always)]
+            fn body($($a: $t),*) $(-> $r)? $b
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+                fn wide($($a: $t),*) $(-> $r)? { body($($a),*) }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi2") {
+                    // SAFETY: 直前に命令の有無を確かめている
+                    return unsafe { wide($($a),*) };
+                }
             }
+            body($($a),*)
+        }
+    };
+}
+pub(crate) use simd;
+
+simd! {
+/// N タップの分離補間。`o` は最初のタップの位置。
+pub fn interp(src: &[i16], s: usize, w: usize, h: usize, kx: &[i32], ky: &[i32], sh: u32, tmp: &mut Vec<i32>, out: &mut Vec<i32>) {
+    let n = kx.len();
+    out.clear();
+    out.resize(w * h, 0);
+    tmp.clear();
+    tmp.resize(w * (h + n - 1), 0);
+    for (j, t) in tmp.chunks_exact_mut(w).enumerate() {
+        let r = &src[j * s..j * s + w + n - 1];
+        for (k, &c) in kx.iter().enumerate() {
+            if c != 0 {
+                for (t, r) in t.iter_mut().zip(&r[k..k + w]) {
+                    *t += c * *r as i32;
+                }
+            }
+        }
+    }
+    let rnd = 1 << (sh - 1);
+    for (j, o) in out.chunks_exact_mut(w).enumerate() {
+        for (k, &c) in ky.iter().enumerate() {
+            if c != 0 {
+                for (o, t) in o.iter_mut().zip(&tmp[(j + k) * w..(j + k + 1) * w]) {
+                    *o += c * *t;
+                }
+            }
+        }
+        for o in o {
+            *o = ((*o + rnd) >> sh).clamp(0, MAXV);
+        }
+    }
+}
+}
+
+simd! {
+/// 原画 (幅 os) と予測の絶対差の和。
+pub fn sad_pred(o: &[i16], os: usize, p: &[i32], w: usize) -> u32 {
+    let mut s = 0u32;
+    for (j, r) in p.chunks_exact(w).enumerate() {
+        for (a, b) in o[j * os..j * os + w].iter().zip(r) {
+            s += (*a as i32 - b).unsigned_abs();
+        }
+    }
+    s
+}
+}
+
+simd! {
+/// 原画と予測の差の、8x8 アダマール変換の絶対値和 (直交変換の尺度)。
+pub fn satd_pred(o: &[i16], os: usize, p: &[i32], w: usize) -> u32 {
+    let h = p.len() / w;
+    let mut s = 0u32;
+    for y in (0..h).step_by(8) {
+        for x in (0..w).step_by(8) {
+            let mut b = [[0i32; 8]; 8];
+            for j in 0..8 {
+                let (a, q) = (&o[(y + j) * os + x..][..8], &p[(y + j) * w + x..][..8]);
+                for i in 0..8 {
+                    b[j][i] = a[i] as i32 - q[i];
+                }
+            }
+            for _ in 0..2 {
+                for st in [1usize, 2, 4] {
+                    for k in 0..8 {
+                        if k & st == 0 {
+                            for i in 0..8 {
+                                let (a, c) = (b[k][i], b[k + st][i]);
+                                b[k][i] = a + c;
+                                b[k + st][i] = a - c;
+                            }
+                        }
+                    }
+                }
+                let t = b;
+                for j in 0..8 {
+                    for i in 0..8 {
+                        b[j][i] = t[i][j];
+                    }
+                }
+            }
+            s += b.iter().flatten().map(|v| v.unsigned_abs()).sum::<u32>() >> 3;
+        }
+    }
+    s
+}
+}
+
+simd! {
+/// 2 つの平面の間の絶対差の和。
+pub fn sad(o: &[i16], os: usize, r: &[i16], rs: usize, w: usize, h: usize) -> u32 {
+    let mut s = 0u32;
+    for j in 0..h {
+        for (a, b) in o[j * os..j * os + w].iter().zip(&r[j * rs..j * rs + w]) {
+            s += (a.wrapping_sub(*b)).unsigned_abs() as u32;
+        }
+    }
+    s
+}
+}
+
+simd! {
+/// 原画と、2 つの参照の平均との絶対差の和。
+pub fn sad_avg(o: &[i16], os: usize, a: &[i16], b: &[i16], rs: usize, w: usize, h: usize) -> u32 {
+    let mut s = 0u32;
+    for j in 0..h {
+        let (a, b) = (&a[j * rs..j * rs + w], &b[j * rs..j * rs + w]);
+        for ((o, a), b) in o[j * os..j * os + w].iter().zip(a).zip(b) {
+            s += (o - ((a + b + 1) >> 1)).unsigned_abs() as u32;
+        }
+    }
+    s
+}
+}
+
+simd! {
+/// 半画素の 1 行: 横・縦・両方。`v` の (先頭 + o) がその行の先頭。
+pub fn half_row(v: &[i16], s: usize, o: usize, t: &mut [i32], hh: &mut [i16], vv: &mut [i16], hv: &mut [i16]) {
+    // 係数 [2, -10, 40, 40, -10, 2] / 64
+    let f = |a: i32, b: i32, c: i32, d: i32, e: i32, g: i32| 2 * (a + g) - 10 * (b + e) + 40 * (c + d);
+    let n = hh.len();
+    let r: [&[i16]; 6] = std::array::from_fn(|k| &v[o + k * s - 2 * s..][..n]);
+    let t = &mut t[..n];
+    for i in 0..n {
+        t[i] = f(r[0][i] as i32, r[1][i] as i32, r[2][i] as i32, r[3][i] as i32, r[4][i] as i32, r[5][i] as i32);
+        vv[i] = ((t[i] + 32) >> 6).clamp(0, MAXV) as i16;
+    }
+    let c = r[2];
+    for i in 2..n - 3 {
+        hh[i] = ((f(c[i - 2] as i32, c[i - 1] as i32, c[i] as i32, c[i + 1] as i32, c[i + 2] as i32, c[i + 3] as i32) + 32) >> 6).clamp(0, MAXV) as i16;
+        hv[i] = ((f(t[i - 2], t[i - 1], t[i], t[i + 1], t[i + 2], t[i + 3]) + 2048) >> 12).clamp(0, MAXV) as i16;
+    }
+}
+}
+
+/// 探索用の半画素画像 (横・縦・両方)。`RefPlane` と同じ並び。
+pub fn half_planes(r: &RefPlane) -> [Vec<i16>; 3] {
+    let mut o = [r.v.clone(), r.v.clone(), r.v.clone()];
+    let rows = r.h + 2 * r.m;
+    let [a, b, c] = &mut o;
+    let k = 32 * r.s;
+    let mut v: Vec<_> = a.chunks_mut(k).zip(b.chunks_mut(k)).zip(c.chunks_mut(k)).collect();
+    crate::fast::par_chunks(&mut v, 1, |i, x| {
+        let ((a, b), c) = &mut x[0];
+        let mut t = vec![0; r.s];
+        for (j, ((a, b), c)) in a.chunks_mut(r.s).zip(b.chunks_mut(r.s)).zip(c.chunks_mut(r.s)).enumerate() {
+            let y = i * 32 + j;
+            if y >= 2 && y + 3 < rows {
+                half_row(&r.v, r.s, y * r.s, &mut t, a, b, c);
+            }
+        }
+    });
+    o
+}
+
+/// 平行移動。`mv` は輝度の 1/4 画素 (色差では 1/8 画素) 単位。画面の外は端の値。
+pub fn motion(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), chroma: bool, out: &mut Vec<i32>) {
+    let q = if chroma { 3 } else { 2 };
+    let f = (1 << q) - 1;
+    let o = r.off(x as i32 + (mv.0 >> q), y as i32 + (mv.1 >> q), w, h);
+    let (fx, fy) = ((mv.0 & f) as usize, (mv.1 & f) as usize);
+    if fx == 0 && fy == 0 {
+        out.clear();
+        for j in 0..h {
+            out.extend(r.v[o + j * r.s..o + j * r.s + w].iter().map(|&v| v as i32));
         }
         return;
     }
-    let (kx, ky) = (&LZ[(mv.0 & 3) as usize], &LZ[(mv.1 & 3) as usize]);
-    let (bx, by) = (x as i32 + (mv.0 >> 2), y as i32 + (mv.1 >> 2));
-    let mut t = vec![0i32; w * (h + 5)];
-    for j in 0..h as i32 + 5 {
-        let yy = (by + j - 2).clamp(0, r.h as i32 - 1) as usize;
-        let row = &r.v[yy * r.w..(yy + 1) * r.w];
-        let o = &mut t[j as usize * w..(j as usize + 1) * w];
-        for (i, o) in o.iter_mut().enumerate() {
-            let xx = bx + i as i32;
-            *o = if mv.0 & 3 == 0 {
-                row[xx.clamp(0, r.w as i32 - 1) as usize] as i32 * 64
-            } else {
-                (0..6).map(|k| kx[k as usize] * row[(xx + k - 2).clamp(0, r.w as i32 - 1) as usize] as i32).sum()
-            };
+    thread_local!(static T: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(vec![]) });
+    T.with_borrow_mut(|t| {
+        if chroma {
+            interp(&r.v[o - r.s - 1..], r.s, w, h, &KEYS[fx], &KEYS[fy], 14, t, out)
+        } else {
+            interp(&r.v[o - 2 * r.s - 2..], r.s, w, h, &LZ[fx], &LZ[fy], 12, t, out)
         }
-    }
-    for j in 0..h {
-        for i in 0..w {
-            let s: i32 = (0..6).map(|k| ky[k] * t[(j + k) * w + i]).sum();
-            out.push(((s + 2048) >> 12).clamp(0, MAXV));
-        }
-    }
+    })
 }

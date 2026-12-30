@@ -1,8 +1,14 @@
-//! 入力系とビットストリーム。フレーム: I / P / COPY。
+//! 入力系とビットストリーム。フレーム: I / P / B (階層 GOP) / COPY。
 use crate::block::{Effort, Pic, Search, Tree};
 use crate::entropy::{Dec, Enc, Frozen, Model, Trace, CLASSES};
-use crate::frame::Frame;
+use crate::fast;
+use crate::frame::{Frame, Plane};
 use crate::model::*;
+use crate::predict::{self, RefPic};
+use crate::prof::section;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 
 pub const MAGIC: &[u8; 3] = b"FV2";
 
@@ -10,7 +16,9 @@ pub const MAGIC: &[u8; 3] = b"FV2";
 pub enum FrameType {
     I = 0,
     P = 1,
-    Copy = 2,
+    /// 前後のフレームを参照する
+    B = 2,
+    Copy = 3,
 }
 
 #[derive(Clone, Debug)]
@@ -24,17 +32,23 @@ pub struct Config {
     pub lambda: f32,
     pub chroma_weight: f32,
     pub dirtx: bool,
-    /// 学習済みフィルターを使う (フレームごとに効果を確かめて選ぶ)
-    pub filter: bool,
+    /// 0 = なし, 1 = 学習済みフィルター (効果のあるフレームだけ), 2 = 軽いデブロック
+    pub filter: u8,
     /// I フレームの間隔 (0: 先頭だけ)
     pub keyint: usize,
     /// 探索の枝を並列に評価する (結果は変わらない)
     pub par: bool,
+    /// 動画用の高速経路
+    pub fast: Option<fast::FastCfg>,
+    /// 階層 GOP の長さ (1, 2, 4, 8)。1 なら B フレームなし
+    pub gop: usize,
+    /// qp の差: I フレーム、B フレームの階層 1, 2, 3
+    pub qp_off: [i32; 4],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: true, keyint: 0, par: true }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, gop: 1, qp_off: [0; 4] }
     }
 }
 
@@ -53,14 +67,14 @@ fn put_uv(o: &mut Vec<u8>, mut v: usize) {
 fn get_uv(d: &[u8], p: &mut usize) -> Result<usize, String> {
     let mut v = 0usize;
     for i in 0..5 {
-        let b = *d.get(*p).ok_or("データが途中で終わっています")?;
+        let b = *d.get(*p).ok_or("truncated data")?;
         *p += 1;
         v |= (b as usize & 127) << (7 * i);
         if b < 128 {
             return Ok(v);
         }
     }
-    Err("数値が不正です".into())
+    Err("invalid number".into())
 }
 
 pub fn seq_header(w: usize, h: usize, fps: (u32, u32)) -> Vec<u8> {
@@ -72,13 +86,46 @@ pub fn seq_header(w: usize, h: usize, fps: (u32, u32)) -> Vec<u8> {
     o
 }
 
-/// 参照フレームの更新。I フレームで以前の参照を捨てる。
-fn push_ref(v: &mut Vec<Frame>, f: Frame, key: bool) {
-    if key {
-        v.clear();
+/// 復元済みのフレーム 1 枚。
+pub struct RefFrame {
+    /// 表示順の番号
+    pub poc: i32,
+    pub f: Frame,
+    pub r: RefPic,
+    /// 以下は符号器だけが使う: 1/4 縮小した原画、半画素画像、動き場、その動き場の参照までの距離
+    pub small: Plane,
+    pub half: [Vec<i16>; 3],
+    pub mvs: Vec<(i16, i16)>,
+    pub mdist: i32,
+}
+
+/// 復元済みフレームの置き場。最後の 2 枚の I / P と、参照される B を持つ。
+#[derive(Default, Clone)]
+pub struct Dpb {
+    anchors: Vec<Arc<RefFrame>>,
+    b: Vec<Arc<RefFrame>>,
+}
+
+impl Dpb {
+    pub fn push(&mut self, r: Arc<RefFrame>, anchor: bool) {
+        if anchor {
+            self.b.clear();
+            self.anchors.insert(0, r);
+            self.anchors.truncate(2);
+        } else {
+            self.b.push(r);
+        }
     }
-    v.insert(0, f);
-    v.truncate(2);
+    /// 表示順 poc のフレームの参照: 過去と未来の最も近い 1 枚ずつ。未来がなければ過去の 2 枚。
+    pub fn refs(&self, poc: i32) -> Vec<Arc<RefFrame>> {
+        let mut v: Vec<&Arc<RefFrame>> = self.anchors.iter().chain(&self.b).collect();
+        v.sort_by_key(|r| ((poc - r.poc).abs(), r.poc));
+        let past = v.iter().filter(|r| r.poc < poc);
+        match v.iter().find(|r| r.poc > poc) {
+            Some(f) => past.take(1).chain([f]).map(|r| (*r).clone()).collect(),
+            None => past.take(2).map(|r| (*r).clone()).collect(),
+        }
+    }
 }
 
 fn sbs(w: usize, h: usize) -> impl Iterator<Item = Node> {
@@ -86,24 +133,25 @@ fn sbs(w: usize, h: usize) -> impl Iterator<Item = Node> {
     (0..h).step_by(s).flat_map(move |y| (0..w).step_by(s).map(move |x| Node { x, y, lw: SB, lh: SB, bt: 0 }))
 }
 
-fn write_tree(s: &mut Enc, pic: &mut Pic, n: &Node, t: &mut Tree) {
-    let (w, h) = (pic.un.w * 8, pic.un.h * 8);
+/// 構文だけを書く (復元は探索側で済んでいる)。
+fn write_tree(s: &mut Enc, un: &mut Units, fc: &FrameCtx, n: &Node, t: &mut Tree) {
+    let (w, h) = (un.w * 8, un.h * 8);
     if n.x >= w || n.y >= h {
         return;
     }
     let forced = n.x + n.w() > w || n.y + n.h() > h;
     match t {
         Tree::Leaf(lf) => {
-            code_split(s, &pic.un, n, Split::None);
-            code_leaf(s, &pic.un, &pic.fc, n, lf);
-            pic.recon(n, lf);
+            code_split(s, un, n, Split::None);
+            code_leaf(s, un, fc, n, lf);
+            un.fill(n.x, n.y, n.w(), n.h(), unit_of(n, lf));
         }
         Tree::Split(sp, v) => {
             if !forced {
-                code_split(s, &pic.un, n, *sp);
+                code_split(s, un, n, *sp);
             }
             for (c, t) in n.children(*sp).iter().zip(v) {
-                write_tree(s, pic, c, t);
+                write_tree(s, un, fc, c, t);
             }
         }
     }
@@ -115,7 +163,7 @@ fn read_tree(s: &mut Dec, pic: &mut Pic, n: &Node) -> Result<(), String> {
         return Ok(());
     }
     if s.overrun() {
-        return Err("データが壊れています".into());
+        return Err("corrupt data".into());
     }
     let forced = n.x + n.w() > w || n.y + n.h() > h;
     let sp = if forced { Split::Quad } else { code_split(s, &pic.un, n, Split::None) };
@@ -131,55 +179,52 @@ fn read_tree(s: &mut Dec, pic: &mut Pic, n: &Node) -> Result<(), String> {
     Ok(())
 }
 
-/// 1 フレームの画素部分の符号化。戻り値は (データ, 復元画像, フィルターの有無, 種類ごとのビット数)。
-pub fn encode_picture(org: &Frame, refr: &[&Frame], cfg: &Config, qp: i32, m: Model) -> (Vec<u8>, Frame, bool, [f64; CLASSES.len()]) {
-    let (enc, mut rec, un) = encode_core(org, refr, cfg, qp, Enc::new(m));
-    let mut filt = false;
-    if let Some(f) = if cfg.filter { crate::filter::apply(&rec, &un, qp) } else { None } {
-        let sse = |a: &Frame| -> i64 { (0..3).map(|p| a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
-        if sse(&f) < sse(&rec) {
-            rec = f;
-            filt = true;
-        }
-    }
-    let stat = enc.stat;
-    (enc.finish(), rec, filt, stat)
+/// 探索で決めた 1 フレーム分。
+struct Decided {
+    trees: Vec<Tree>,
+    rec: Frame,
+    un: Units,
 }
 
-/// 学習用: 構文の記録と総ビット数。
-pub fn encode_trace(org: &Frame, cfg: &Config, qp: i32, m: Model) -> (Trace, f64) {
-    let mut e = Enc::new(m);
-    e.trace = Some(Trace::default());
-    let (e, _, _) = encode_core(org, &[], cfg, qp, e);
-    (e.trace.unwrap(), e.stat.iter().sum())
-}
-
-fn encode_core(org: &Frame, refr: &[&Frame], cfg: &Config, qp: i32, mut enc: Enc) -> (Enc, Frame, Units) {
+/// 丁寧な探索: 最上位ブロックごとに、確率モデルを更新しながら決める。
+fn decide_full(org: &Frame, refs: &[Arc<RefFrame>], cfg: &Config, qp: i32, enc: &mut Enc) -> Decided {
     let (w, h) = (org.p[0].w, org.p[0].h);
     let cqp = (qp + cfg.cqp_off).clamp(0, 127);
-    let st = crate::residual::step(qp) as f32 / 16.0;
-    let lambda = cfg.lambda * st * st;
-    let mut out = Pic::new(w, h, qp, cqp, refr.to_vec(), cfg.dirtx);
-    let mut sp = Pic::new(w, h, qp, cqp, refr.to_vec(), cfg.dirtx);
+    let mut sp = Pic::new(w, h, qp, cqp, refs.iter().map(|r| &r.r).collect(), cfg.dirtx);
+    let mut un = Units::new(w, h);
+    let mut trees = vec![];
     for n in sbs(w, h) {
         let snap = Frozen::new(&enc.m);
-        let mut s = Search { pic: sp, org, m: &snap, lambda, wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), par: cfg.par };
+        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), par: cfg.par };
         let (_, mut t) = s.node(&n, f32::MAX).expect("search always finds a tree");
         sp = s.pic;
-        write_tree(&mut enc, &mut out, &n, &mut t);
-        debug_assert!(out.rec == sp.rec);
+        write_tree(enc, &mut un, &sp.fc, &n, &mut t);
+        trees.push(t);
     }
-    (enc, out.rec, out.un)
+    Decided { trees, rec: sp.rec, un }
 }
 
-/// 学習用: フィルター前の復元画像とブロック情報。
-pub fn encode_raw(org: &Frame, cfg: &Config, qp: i32, m: Model) -> (Frame, Units) {
-    let (_, r, u) = encode_core(org, &[], cfg, qp, Enc::new(m));
-    (r, u)
+fn lambda(cfg: &Config, qp: i32) -> f32 {
+    let st = crate::residual::step(qp) as f32 / 16.0;
+    cfg.lambda * st * st
 }
 
-fn frame_header(t: FrameType, qp: i32, cfg: &Config, filt: bool) -> Vec<u8> {
-    let mut o = vec![t as u8 | (cfg.dirtx as u8) << 2 | (filt as u8) << 3];
+/// 学習用: 構文の記録、総ビット数、フィルター前の復元画像とブロック情報。
+pub fn encode_trace(org: &Frame, cfg: &Config, qp: i32, m: Model) -> (Trace, f64, Frame, Units) {
+    let mut e = Enc::new(m);
+    e.trace = Some(Trace::default());
+    let d = decide_full(org, &[], cfg, qp, &mut e);
+    let bits = e.stat.iter().sum();
+    (e.trace.unwrap(), bits, d.rec, d.un)
+}
+
+/// 1 バイト目: 種類 2, 方向 DCT 1, フィルター 2, 参照されるか 1。2 バイト目: 直前の I / P からの表示順の差 + 128。
+fn frame_header(t: FrameType, qp: i32, cfg: &Config, filt: u8, refd: bool, dpoc: i32) -> Vec<u8> {
+    let mut o = vec![t as u8 | (cfg.dirtx as u8) << 2 | filt << 3 | (refd as u8) << 5];
+    if t != FrameType::I || dpoc != 1 {
+        o[0] |= 64;
+        o.push((dpoc + 128) as u8);
+    }
     if t != FrameType::Copy {
         o.push(qp as u8);
         o.push((cfg.cqp_off.clamp(-64, 63) + 64) as u8);
@@ -187,83 +232,289 @@ fn frame_header(t: FrameType, qp: i32, cfg: &Config, filt: bool) -> Vec<u8> {
     o
 }
 
-/// 復元画像を内部の大きさ (8 の倍数) で持つ符号器。
-pub struct Encoder {
-    pub cfg: Config,
-    w: usize,
-    h: usize,
-    /// 参照フレーム (新しい順に最大 2 枚)
-    refs: Vec<Frame>,
-    n: usize,
-    pub stat: [f64; CLASSES.len()],
+struct Header {
+    ty: FrameType,
+    dirtx: bool,
+    filt: u8,
+    refd: bool,
+    dpoc: i32,
+    qp: i32,
+    cqp: i32,
+    len: usize,
+}
+
+fn parse_header(b: &[u8]) -> Result<Header, String> {
+    let g = |i: usize| b.get(i).map(|&v| v as i32).ok_or("truncated data");
+    let t = g(0)?;
+    let ty = [FrameType::I, FrameType::P, FrameType::B, FrameType::Copy][(t & 3) as usize];
+    let mut len = 1;
+    let mut dpoc = 1;
+    if t & 64 != 0 {
+        dpoc = g(1)? - 128;
+        len = 2;
+    }
+    let (mut qp, mut cqp) = (0, 0);
+    if ty != FrameType::Copy {
+        qp = g(len)?.min(127);
+        cqp = (qp + g(len + 1)? - 64).clamp(0, 127);
+        len += 2;
+    }
+    Ok(Header { ty, dirtx: t & 4 != 0, filt: (t >> 3 & 3) as u8, refd: t & 32 != 0, dpoc, qp, cqp, len })
 }
 
 pub struct Coded {
     pub ty: FrameType,
+    /// 表示順の番号
+    pub poc: usize,
+    pub qp: i32,
     pub data: Vec<u8>,
-    pub rec: Frame,
+    pub rec: Arc<RefFrame>,
+    /// 構文要素ごとのビット数
+    pub stat: [f64; CLASSES.len()],
+    pub trace: Option<Trace>,
+}
+
+type Job = JoinHandle<(Coded, Model)>;
+
+/// 符号器。階層 GOP の分だけ入力をためて並べ替えるので、結果は符号化順に遅れて返る。
+/// 高速経路では、エントロピー符号化を次のフレームの解析と並行に行う。
+pub struct Encoder {
+    pub cfg: Config,
+    w: usize,
+    h: usize,
+    dpb: Dpb,
+    n: usize,
+    /// 直前の I / P の表示順
+    last: i32,
+    pend: Vec<(i32, Frame)>,
+    model: Option<Model>,
+    job: Option<Job>,
+    out: Vec<Coded>,
+    /// 学習用に構文を記録する
+    pub record: bool,
+}
+
+/// 事前学習だけの固定モデル (高速経路の符号量の見積もり)。
+fn frozen() -> &'static Frozen {
+    static F: OnceLock<Frozen> = OnceLock::new();
+    F.get_or_init(|| Frozen::new(&Model::pretrained()))
 }
 
 impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
-        Encoder { cfg, w, h, refs: vec![], n: 0, stat: [0.0; CLASSES.len()] }
+        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, job: None, out: vec![], record: false }
     }
 
-    /// 次のフレームを符号化する (フレームの長さを付けたデータを返す)。
-    pub fn frame(&mut self, f: &Frame) -> Coded {
-        let org = f.resized(pad8(self.w), pad8(self.h));
-        let key = self.n == 0 || (self.cfg.keyint > 0 && self.n % self.cfg.keyint == 0);
-        let qp = self.cfg.qp.clamp(0, 127);
-        self.n += 1;
-        let ty = if key {
-            FrameType::I
-        } else if self.is_copy(&org, qp) {
-            FrameType::Copy
-        } else {
-            FrameType::P
-        };
-        let mut body = vec![];
-        if ty != FrameType::Copy {
-            let r: Vec<&Frame> = if ty == FrameType::P { self.refs.iter().collect() } else { vec![] };
-            let (d, rec, filt, stat) = encode_picture(&org, &r, &self.cfg, qp, Model::pretrained());
-            body = frame_header(ty, qp, &self.cfg, filt);
-            body.extend(d);
-            push_ref(&mut self.refs, rec, ty == FrameType::I);
-            self.stat = stat;
-        } else {
-            body.push(ty as u8);
+    fn finish_job(&mut self) {
+        if let Some(j) = self.job.take() {
+            let _t = section("wait entropy");
+            let (c, m) = j.join().expect("entropy coder failed");
+            self.model = Some(m);
+            self.out.push(c);
         }
-        let mut data = vec![];
-        put_uv(&mut data, body.len());
-        data.extend(body);
-        Coded { ty, data, rec: self.refs[0].resized(self.w, self.h) }
     }
 
-    /// 前の復元画像との差が量子化誤差の範囲に収まるブロックだけなら COPY。
-    fn is_copy(&self, org: &Frame, qp: i32) -> bool {
-        let r = &self.refs[0];
-        let st = crate::residual::step(qp) as f64 / 16.0;
-        let lim = (st * st / 24.0).max(1.0);
-        for pl in 0..3 {
-            let (a, b) = (&org.p[pl], &r.p[pl]);
-            for y in (0..a.h).step_by(16) {
-                for x in (0..a.w).step_by(16) {
-                    let (mut s, mut n) = (0i64, 0i64);
-                    for j in y..(y + 16).min(a.h) {
-                        for i in x..(x + 16).min(a.w) {
-                            let d = (a.at(i, j) - b.at(i, j)) as i64;
-                            s += d * d;
-                            n += 1;
-                        }
-                    }
-                    if s as f64 > lim * n as f64 {
-                        return false;
-                    }
+    /// 次のフレームを入れる。符号化の終わったフレームを符号化順に返す。
+    pub fn push(&mut self, f: &Frame) -> Vec<Coded> {
+        let poc = self.n as i32;
+        self.n += 1;
+        self.pend.push((poc, f.resized(pad8(self.w), pad8(self.h))));
+        if self.is_intra(poc) || self.pend.len() >= self.cfg.gop.clamp(1, 8) {
+            self.code_gop();
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// 残りをすべて符号化する。
+    pub fn flush(&mut self) -> Vec<Coded> {
+        self.code_gop();
+        self.finish_job();
+        std::mem::take(&mut self.out)
+    }
+
+    fn is_intra(&self, poc: i32) -> bool {
+        poc == 0 || (self.cfg.keyint > 0 && poc as usize % self.cfg.keyint == 0)
+    }
+
+    /// ためたフレームを、最後の 1 枚 (I / P) → 間を 2 分する B の順に符号化する。
+    fn code_gop(&mut self) {
+        let v = std::mem::take(&mut self.pend);
+        let Some((poc, f)) = v.last() else { return };
+        let base = self.last;
+        self.picture(f, *poc, base, 0, true);
+        self.last = *poc;
+        self.code_b(&v[..v.len() - 1], 1);
+    }
+
+    fn code_b(&mut self, v: &[(i32, Frame)], depth: usize) {
+        if v.is_empty() {
+            return;
+        }
+        let m = v.len() / 2;
+        self.picture(&v[m].1, v[m].0, self.last, depth, v.len() > 1);
+        self.code_b(&v[..m], depth + 1);
+        self.code_b(&v[m + 1..], depth + 1);
+    }
+
+    /// 1 枚を符号化する。`refd`: 他のフレームから参照される。
+    fn picture(&mut self, org: &Frame, poc: i32, base: i32, depth: usize, refd: bool) {
+        let intra = depth == 0 && self.is_intra(poc);
+        let refs = if intra { vec![] } else { self.dpb.refs(poc) };
+        let dpoc = poc - base;
+        let copy = !intra && {
+            let _t = section("copy test");
+            is_copy(org, &refs[0].f, self.cfg.qp)
+        };
+        if copy {
+            let mut data = vec![];
+            let h = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..self.cfg.clone() }, 0, refd, dpoc);
+            put_uv(&mut data, h.len());
+            data.extend(h);
+            let s = &refs[0];
+            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: vec![], mdist: 0 });
+            if refd {
+                self.dpb.push(rec.clone(), depth == 0);
+            }
+            let c = Coded { ty: FrameType::Copy, poc: poc as usize, qp: self.cfg.qp, data, rec, stat: [0.0; CLASSES.len()], trace: None };
+            self.finish_job();
+            let m = self.model.take().unwrap();
+            self.job = Some(std::thread::spawn(move || (c, m)));
+            return;
+        }
+        let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
+        let off = if intra { self.cfg.qp_off[0] } else if depth > 0 { self.cfg.qp_off[depth.min(3)] } else { 0 };
+        let qp = (self.cfg.qp + off).clamp(0, 127);
+        let cqp = (qp + self.cfg.cqp_off).clamp(0, 127);
+        let cfg = self.cfg.clone();
+        let (fc, d, enc);
+        let small = {
+            let _t = section("downscale");
+            fast::small(&org.p[0])
+        };
+        let (mut mvs, mut mdist) = (vec![], 0);
+        if let Some(fast) = cfg.fast {
+            let lam = lambda(&cfg, qp);
+            let mut pic = Pic::new(org.p[0].w, org.p[0].h, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
+            let mut trees;
+            if intra {
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false };
+                trees = vec![];
+                let _t = section("I frame");
+                for n in sbs(org.p[0].w, org.p[0].h) {
+                    trees.push(s.node(&n, f32::MAX).unwrap().1);
+                    s.memo.clear();
+                }
+                pic = s.pic;
+            } else {
+                let _t = section("analyze");
+                let a = fast::analyze(org, &small, poc, &refs, qp, cqp, lam, fast, frozen());
+                mvs = a.mvs;
+                mdist = poc - refs[0].poc;
+                drop(_t);
+                let _t = section("intra in P/B");
+                pic.rec = a.rec;
+                trees = a.trees;
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false };
+                for (n, t) in sbs(org.p[0].w, org.p[0].h).zip(&mut trees) {
+                    s.finish_intra(&n, t);
+                }
+                pic = s.pic;
+            }
+            fc = FrameCtx { nref: if intra { 0 } else { refs.len() }, dirtx: false };
+            d = Decided { trees, rec: pic.rec, un: pic.un };
+            self.finish_job();
+            enc = None;
+        } else {
+            self.finish_job();
+            let m = if intra { None } else { self.model.take() };
+            let mut e = Enc::new(m.unwrap_or_else(Model::pretrained));
+            e.trace = self.record.then(Trace::default);
+            d = decide_full(org, &refs, &cfg, qp, &mut e);
+            fc = FrameCtx { nref: refs.len() * (!intra) as usize, dirtx: cfg.dirtx };
+            enc = Some(e);
+        }
+        let mut rec = d.rec;
+        let mut filt = 0;
+        let t = section("filter");
+        if cfg.filter > 0 {
+            if let Some(f) = fast::apply_filter(cfg.filter, rec.clone(), &d.un, qp, cqp) {
+                let sse = |a: &Frame| -> i64 { (0..3).map(|p| a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
+                if cfg.filter == 2 || sse(&f) < sse(&rec) {
+                    rec = f;
+                    filt = cfg.filter;
                 }
             }
         }
-        true
+        drop(t);
+        let t = section("reference");
+        let head = frame_header(ty, qp, &Config { dirtx: fc.dirtx, ..cfg.clone() }, filt, refd, dpoc);
+        let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
+        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist });
+        if refd {
+            self.dpb.push(rec.clone(), depth == 0);
+        }
+        drop(t);
+        // エントロピー符号化は別スレッドで行い、その間に次のフレームの解析へ進む
+        let start = if intra { None } else { self.model.take() };
+        let record = self.record;
+        let mut trees = d.trees;
+        let (w, h) = (org.p[0].w, org.p[0].h);
+        self.job = Some(std::thread::spawn(move || {
+            let _t = section("entropy (thread)");
+            let e = enc.unwrap_or_else(|| {
+                let mut e = Enc::new(start.unwrap_or_else(Model::pretrained));
+                e.trace = record.then(Trace::default);
+                let mut un = Units::new(w, h);
+                for (n, t) in sbs(w, h).zip(&mut trees) {
+                    write_tree(&mut e, &mut un, &fc, &n, t);
+                }
+                e
+            });
+            let stat = e.stat;
+            let mut e = e;
+            let trace = e.trace.take();
+            let (b, m) = e.finish_with_model();
+            let mut data = vec![];
+            put_uv(&mut data, head.len() + b.len());
+            data.extend(head);
+            data.extend(b);
+            (Coded { ty, poc: poc as usize, qp, data, rec, stat, trace }, m)
+        }));
     }
+}
+
+/// 前の復元画像との差が量子化誤差の範囲に収まるブロックだけなら COPY。
+fn is_copy(org: &Frame, r: &Frame, qp: i32) -> bool {
+    let st = crate::residual::step(qp) as f64 / 16.0;
+    let lim = (st * st / 24.0).max(1.0);
+    for pl in 0..3 {
+        let (a, b) = (&org.p[pl], &r.p[pl]);
+        for y in (0..a.h).step_by(16) {
+            for x in (0..a.w).step_by(16) {
+                let (mut s, mut n) = (0i64, 0i64);
+                for j in y..(y + 16).min(a.h) {
+                    for i in x..(x + 16).min(a.w) {
+                        let d = (a.at(i, j) - b.at(i, j)) as i64;
+                        s += d * d;
+                        n += 1;
+                    }
+                }
+                if s as f64 > lim * n as f64 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub struct FrameInfo {
+    pub ty: FrameType,
+    pub poc: i32,
+    pub qp: i32,
+    pub filter: u8,
+    pub refd: bool,
+    pub bytes: usize,
 }
 
 pub struct Decoder<'a> {
@@ -272,107 +523,184 @@ pub struct Decoder<'a> {
     pub w: usize,
     pub h: usize,
     pub fps: (u32, u32),
-    /// 参照フレーム (新しい順に最大 2 枚)
-    refs: Vec<Frame>,
+    dpb: Dpb,
+    model: Option<Model>,
+    last: i32,
+    /// 表示待ちのフレーム
+    wait: BTreeMap<i32, Arc<RefFrame>>,
+    shown: i32,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(d: &'a [u8]) -> Result<Self, String> {
         if !d.starts_with(MAGIC) {
-            return Err("FVC2 のファイルではありません".into());
+            return Err("not an FVC2 file".into());
         }
         let mut p = MAGIC.len();
         let (w, h) = (get_uv(d, &mut p)?, get_uv(d, &mut p)?);
         let fps = (get_uv(d, &mut p)? as u32, get_uv(d, &mut p)? as u32);
         if w == 0 || h == 0 || w > 65535 || h > 65535 || w * h > 1 << 28 {
-            return Err("画像の大きさが不正です".into());
+            return Err("invalid picture size".into());
         }
-        Ok(Decoder { d, p, w, h, fps, refs: vec![] })
+        Ok(Decoder { d, p, w, h, fps, dpb: Dpb::default(), model: None, last: -1, wait: BTreeMap::new(), shown: -1 })
     }
 
-    pub fn next(&mut self) -> Result<Option<Frame>, String> {
-        if self.p >= self.d.len() {
-            return Ok(None);
+    fn unit(&self, p: &mut usize) -> Result<&'a [u8], String> {
+        let n = get_uv(self.d, p)?;
+        let b = self.d.get(*p..*p + n).ok_or("truncated data")?;
+        *p += n;
+        Ok(b)
+    }
+
+    /// 復号せずにフレームの一覧を作る (符号化順)。
+    pub fn frames(&self) -> Result<Vec<FrameInfo>, String> {
+        let mut p = self.p;
+        let mut last = -1;
+        let mut anchor = -1;
+        let mut v = vec![];
+        while p < self.d.len() {
+            let b = self.unit(&mut p)?;
+            let h = parse_header(b)?;
+            let poc = if h.dpoc > 0 { anchor + h.dpoc } else { last + h.dpoc };
+            if h.dpoc > 0 {
+                last = poc;
+                anchor = poc;
+            }
+            v.push(FrameInfo { ty: h.ty, poc, qp: h.qp, filter: h.filt, refd: h.refd, bytes: b.len() });
         }
-        let n = get_uv(self.d, &mut self.p)?;
-        let b = self.d.get(self.p..self.p + n).ok_or("データが途中で終わっています")?;
-        self.p += n;
-        let t = *b.first().ok_or("空のフレームです")?;
-        if t & 3 != FrameType::Copy as u8 {
-            if b.len() < 3 || t & 3 == 3 {
-                return Err("フレームの種類が不正です".into());
+        Ok(v)
+    }
+
+    /// 表示順に次のフレームを返す。None: 終わり。
+    pub fn next(&mut self) -> Result<Option<Frame>, String> {
+        loop {
+            let end = self.p >= self.d.len();
+            // 次の表示順のフレームが揃ったか、もう読むものがなければ出す
+            if let Some((&k, _)) = self.wait.first_key_value() {
+                if end || k == self.shown + 1 {
+                    self.shown = k;
+                    let r = self.wait.remove(&k).unwrap();
+                    return Ok(Some(r.f.resized(self.w, self.h)));
+                }
             }
-            let qp = b[1] as i32;
-            let cqp = (qp + b[2] as i32 - 64).clamp(0, 127);
-            let r: Vec<&Frame> = if t & 3 == FrameType::P as u8 { self.refs.iter().collect() } else { vec![] };
-            if r.is_empty() && t & 3 == FrameType::P as u8 {
-                return Err("参照フレームがありません".into());
+            if end {
+                return Ok(None);
             }
+            self.decode()?;
+            if self.wait.len() > 32 {
+                return Err("corrupt display order".into());
+            }
+        }
+    }
+
+    fn decode(&mut self) -> Result<(), String> {
+        let mut p = self.p;
+        let b = self.unit(&mut p)?;
+        self.p = p;
+        let hd = parse_header(b)?;
+        // 正の差は I / P (直前の I / P から)、負の差は B
+        let anchor = hd.dpoc > 0;
+        let poc = self.last + hd.dpoc;
+        let intra = hd.ty == FrameType::I;
+        if poc < 0 || (hd.ty == FrameType::B && anchor) {
+            return Err("corrupt display order".into());
+        }
+        let refs = if intra { vec![] } else { self.dpb.refs(poc) };
+        if refs.is_empty() && !intra {
+            return Err("missing reference frame".into());
+        }
+        let rf = if hd.ty == FrameType::Copy {
+            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: vec![], mdist: 0 }
+        } else {
             let (w, h) = (pad8(self.w), pad8(self.h));
-            let mut pic = Pic::new(w, h, qp, cqp, r, t & 4 != 0);
-            let mut s = Dec::new(Model::pretrained(), &b[3..]);
+            let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
+            let m = if intra { None } else { self.model.take() };
+            let mut s = Dec::new(m.unwrap_or_else(Model::pretrained), &b[hd.len..]);
             for n in sbs(w, h) {
                 read_tree(&mut s, &mut pic, &n)?;
             }
-            let mut rec = pic.rec;
-            if t & 8 != 0 {
-                rec = crate::filter::apply(&rec, &pic.un, qp).ok_or("フィルターの係数がありません")?;
-            }
-            push_ref(&mut self.refs, rec, t & 3 == FrameType::I as u8);
+            let Pic { rec, un, .. } = pic;
+            self.model = Some(s.m);
+            let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp).ok_or("unsupported filter")?;
+            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs: vec![], mdist: 0 }
+        };
+        let rf = Arc::new(rf);
+        if hd.refd {
+            self.dpb.push(rf.clone(), anchor);
         }
-        let r = self.refs.first().ok_or("参照フレームがありません")?;
-        Ok(Some(r.resized(self.w, self.h)))
+        if anchor {
+            self.last = poc;
+        }
+        if poc > self.shown {
+            self.wait.insert(poc, rf);
+        }
+        Ok(())
     }
 }
 
+/// 静止画 1 枚。
+pub fn encode_still(f: &Frame, cfg: &Config) -> Coded {
+    let mut e = Encoder::new(f.p[0].w, f.p[0].h, cfg.clone());
+    e.push(f).into_iter().chain(e.flush()).next().unwrap()
+}
+
+/// (データ, 復元画像, qp, 構文要素ごとのビット数)
+pub type Still = (Vec<u8>, Frame, i32, [f64; CLASSES.len()]);
+
 /// 静止画を目標サイズ以下で最も良くなるように符号化する。
-/// 軽い探索で qp の見当を付け、本来の探索で λ を 3 通り試して、2 乗誤差の最も小さいものを選ぶ。
-pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> (Vec<u8>, Frame, i32) {
+/// 軽い探索で qp の見当を付け、本来の探索で qp と λ を少しずつ動かして、収まる中で 2 乗誤差の最も小さいものを選ぶ。
+pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
     let (w, h) = (f.p[0].w, f.p[0].h);
     let run = |qp: i32, cfg: &Config| {
         let mut o = seq_header(w, h, (0, 1));
-        let c = Encoder::new(w, h, Config { qp, ..cfg.clone() }).frame(f);
+        let c = encode_still(f, &Config { qp, ..cfg.clone() });
         o.extend(c.data);
-        (o, c.rec, qp)
+        (o, c.rec.f.resized(w, h), qp, c.stat)
     };
     let mut light = cfg.clone();
-    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0 };
-    light.filter = false;
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false };
+    light.filter = 0;
     let (mut lo, mut hi) = (0, 127);
     while lo < hi {
         let m = (lo + hi) / 2;
         if run(m, &light).0.len() <= target { hi = m } else { lo = m + 1 }
     }
     let err = |r: &Frame| -> f64 { (0..3).map(|p| r.p[p].v.iter().zip(&f.p[p].v).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>()).sum() };
-    let mut best: Option<(f64, (Vec<u8>, Frame, i32))> = None;
-    let mut q = lo;
-    for k in [1.0, 0.8, 1.25] {
-        let c = Config { lambda: cfg.lambda * k, ..cfg.clone() };
-        let mut cur = run(q, &c);
-        // 収まるまで粗くし、収まったら余りがある限り細かくする
-        let mut fit = None;
-        while cur.0.len() > target && cur.2 < 127 {
-            cur = run(cur.2 + 1, &c);
-            if cur.0.len() <= target {
-                fit = Some(cur.clone());
-            }
-        }
-        if fit.is_none() {
-            while cur.2 > 0 {
-                let n = run(cur.2 - 1, &c);
-                if n.0.len() > target {
-                    break;
-                }
-                cur = n;
-            }
-            fit = Some(cur);
-        }
-        let r = fit.unwrap();
-        q = r.2;
-        let e = err(&r.1);
-        let better = best.as_ref().is_none_or(|b| (r.0.len() <= target, -e) > (b.1 .0.len() <= target, -b.0));
-        if better {
+    let mut best: Option<(f64, Still)> = None;
+    // 結果を記録し、収まったかを返す
+    let mut test = |q: i32, k: f32| -> bool {
+        let r = run(q, &Config { lambda: cfg.lambda * k, ..cfg.clone() });
+        let (fit, e) = (r.0.len() <= target, err(&r.1));
+        if best.as_ref().is_none_or(|b| (fit, -e) > (b.1 .0.len() <= target, -b.0)) {
             best = Some((e, r));
+        }
+        fit
+    };
+    // 収まる最も細かい qp
+    let mut q = lo;
+    if test(q, 1.0) {
+        while q > 0 && test(q - 1, 1.0) {
+            q -= 1;
+        }
+    } else {
+        while q < 127 {
+            q += 1;
+            if test(q, 1.0) {
+                break;
+            }
+        }
+    }
+    // qp 1 段の間を λ で埋めて、目標サイズを使い切る
+    for k in [0.93, 0.87, 0.8, 0.73] {
+        if !test(q, k) {
+            break;
+        }
+    }
+    for d in 1..=2 {
+        for k in [1.08f32, 1.17, 1.27, 1.38] {
+            if q >= d && test(q - d, k.powi(d)) {
+                break;
+            }
         }
     }
     best.unwrap().1

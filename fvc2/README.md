@@ -1,0 +1,27 @@
+# FVC2 (Rust)
+
+特許フリーを目指して作り直した画像・動画コーデック。予測 = Σ 重み × 変換器(参照元)、復号 = 予測 + 残差、という 1 つの式を全階層で使う。
+法的に特許フリーであることを保証するものではない。
+
+- フレーム: I / P / B (階層 GOP) / COPY
+- 分割: 8x8〜256x256、四分割と縦横の二分割
+- 予測: イントラ (平均、距離重み、33 方向)、動き補償、2 つの予測の重み付き和、予測の継承、輝度誘導の色差
+- 残差: 2D DCT-II / 方向走査 + DCT-II、バンドごとの PVQ (K とパルス位置)
+- フィルター: 学習済みの整数畳み込み、または軽いデブロック (動画用)
+- エントロピー: コンテキスト混合 + 2 値 rANS (事前学習した初期値 `src/prior.bin`)
+
+未実装: WARP、ブロックバッファー、E8、バンド間予測、線画系、PQMF、PPMd。
+
+    cargo build --release
+    cargo test --release
+    target/release/fvc2 --help
+
+学習には Kodak (検証用 4 枚を除く) と CLIC 2020 の検証画像を使った。lena は学習に使っていない。
+
+## 測定 (4 コア、輝度 PSNR)
+
+lena 512x512、2 KiB: 2,044 バイトで Y 30.03 dB / RGB 27.39 dB (`-p veryslow`)。
+VVenC slower は 2,001 バイトで Y 30.23 / RGB 28.61 dB、libaom は 1,979 バイトで Y 29.40 / RGB 27.77 dB。
+
+動画 (`-p medium`、x264 medium 比の BD-rate、負が良い): FourPeople 720p -3.8%、akiyo +7%、parkrun 720p +19%、foreman +28%。
+速度は x264 medium の 1/8〜1/4 程度。

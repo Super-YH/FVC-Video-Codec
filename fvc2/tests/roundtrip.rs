@@ -18,18 +18,16 @@ fn picture(w: usize, h: usize, t: usize) -> Frame {
     rgb_to_frame(&Rgb { w, h, d })
 }
 
+/// 戻り値は表示順の復元画像と種類。
 fn stream(fr: &[Frame], cfg: Config) -> (Vec<u8>, Vec<Frame>, Vec<FrameType>) {
     let (w, h) = (fr[0].p[0].w, fr[0].p[0].h);
     let mut e = Encoder::new(w, h, cfg);
     let mut o = seq_header(w, h, (30, 1));
-    let (mut r, mut t) = (vec![], vec![]);
-    for f in fr {
-        let c = e.frame(f);
-        o.extend(&c.data);
-        r.push(c.rec);
-        t.push(c.ty);
-    }
-    (o, r, t)
+    let mut v: Vec<Coded> = fr.iter().flat_map(|f| e.push(f)).collect();
+    v.extend(e.flush());
+    v.iter().for_each(|c| o.extend(&c.data));
+    v.sort_by_key(|c| c.poc);
+    (o, v.iter().map(|c| c.rec.f.resized(w, h)).collect(), v.iter().map(|c| c.ty).collect())
 }
 
 fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
@@ -42,7 +40,7 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5 }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false }][k];
     Config { qp, effort, ..Config::default() }
 }
 
@@ -63,6 +61,36 @@ fn video_matches_encoder() {
     let (d, r, t) = stream(&fr, cfg(64, 1));
     assert_eq!(t[..4], [FrameType::I, FrameType::P, FrameType::P, FrameType::P]);
     assert!(decode(&d).unwrap() == r);
+    let (d, r, t) = stream(&fr, Config { gop: 4, ..cfg(64, 1) });
+    assert_eq!(t[..4], [FrameType::I, FrameType::B, FrameType::B, FrameType::B]);
+    assert!(decode(&d).unwrap() == r);
+}
+
+/// 動画用の高速経路 (3 段階) も復号結果が一致する。
+#[test]
+fn realtime_path_matches_encoder() {
+    use fvc2::fast::FastCfg;
+    for (w, h) in [(120, 88), (333, 211), (16, 16), (8, 200)] {
+        let fr: Vec<Frame> = (0..13).map(|t| picture(w, h, t)).collect();
+        for (qp, k) in [(20, 2), (64, 0), (64, 1), (90, 2)] {
+            let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, rdoq: k > 1, satd: k > 0 });
+            let effort = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true };
+            let c = Config { qp, effort, fast, filter: 2, gop: [1, 4, 8][k], qp_off: [-5, 4, 7, 9], keyint: 10, ..Config::default() };
+            let (d, r, t) = stream(&fr, c);
+            assert_eq!(t[10], FrameType::I);
+            assert!(w < 100 || t.contains(&FrameType::B) == (k > 0));
+            let o = decode(&d).unwrap();
+            for i in 0..r.len() {
+                for p in 0..3 {
+                    let e = (0..r[i].p[p].v.len()).filter(|&j| o[i].p[p].v[j] != r[i].p[p].v[j]).collect::<Vec<_>>();
+                    if !e.is_empty() {
+                        let pw = r[i].p[p].w;
+                        panic!("{w}x{h} q{qp} level {k}: frame {i} plane {p}: {} pixels differ, first at ({}, {})", e.len(), e[0] % pw, e[0] / pw);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -72,7 +100,7 @@ fn static_frame_is_copy() {
     // 復元画像そのものを次の入力にすると COPY になる
     let (d2, r2, t) = stream(&[f, r[0].clone()], cfg(40, 1));
     assert_eq!(t[1], FrameType::Copy);
-    assert_eq!(d2.len(), d.len() + 2);
+    assert_eq!(d2.len(), d.len() + 3);
     assert!(decode(&d2).unwrap() == r2);
 }
 
@@ -87,7 +115,7 @@ fn quality_improves_with_rate() {
 #[test]
 fn target_size_is_respected() {
     let f = picture(128, 96, 0);
-    let (d, r, _) = encode_still_target(&f, &cfg(0, 0), 600);
+    let (d, r, ..) = encode_still_target(&f, &cfg(0, 0), 600);
     assert!(d.len() <= 600 && d.len() > 300, "{}", d.len());
     assert!(decode(&d).unwrap() == [r]);
 }

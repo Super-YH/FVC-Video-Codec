@@ -1,178 +1,447 @@
+use fvc2::block::Effort;
 use fvc2::codec::*;
-use fvc2::entropy::{Cls, Model};
+use fvc2::entropy::{Cls, Model, CLASSES};
+use fvc2::fast::FastCfg;
 use fvc2::frame::*;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::time::Instant;
 
-const USAGE: &str = "使い方:
-  fvc2 enc <入力.ppm|.y4m> <出力.fv2> [オプション]
-  fvc2 dec <入力.fv2> <出力.ppm|.y4m>
-  fvc2 train <出力 prior.bin> <学習画像.ppm>...
-オプション:
-  -q N             量子化 (0-127、既定 48。8 増えると量子化幅が 2 倍)
-  --target-bytes N 静止画を N バイト以下に収める
-  --effort 0..3    探索の量 (既定 1)
-  --frames N       符号化するフレーム数
-  --keyint N       I フレームの間隔
-  --cqp N          色差の量子化の差
-  --lambda X       λ の係数
-  --no-dirtx       方向走査 DCT を使わない
-  --no-filter      学習済みフィルターを使わない
-  --quiet          統計を出さない";
+const USAGE: &str = "FVC2 - experimental image/video codec
+
+Usage:
+  fvc2 enc  <input.ppm|input.y4m|-> <output.fv2> [options]   encode (- = Y4M from stdin)
+  fvc2 dec  <input.fv2> <output.ppm|output.y4m|->            decode (- = Y4M to stdout)
+  fvc2 info <input.fv2>                                      list the frames in a file
+
+Rate control:
+  -q, --qp N           quantizer, 0-127 (default 64; +8 doubles the step size)
+  --target-bytes N     still images only: best quality that fits in N bytes
+
+Speed / quality:
+  -p, --preset NAME    ultrafast  fast  medium          real-time path, light deblocking
+                       slow  slower  veryslow  placebo  full search, learned filter
+                       (default: fast for video, slower for still images)
+  --filter MODE        none | deblock | learned         override the preset's loop filter
+  --cqp N              chroma quantizer offset (default 4)
+  --lambda X           rate-distortion multiplier (default 0.11)
+
+Video:
+  --keyint N           distance between I frames (default 250, 0 = first frame only)
+  --gop N              hierarchical group length: 1 (no B frames), 2, 4, 8 (default 8)
+  --frames N           stop after N frames
+  --seek N             skip the first N frames
+
+Output:
+  -v, --verbose        one line per frame
+  --quiet              errors only
+  --no-psnr            do not measure PSNR (slightly faster)
+  -h, --help           this text";
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn effort(k: usize) -> fvc2::block::Effort {
-    use fvc2::block::Effort as E;
-    [E { modes: 2, bt: 0, tx: 0, blend: 0 }, E { modes: 3, bt: 2, tx: 1, blend: 5 }, E { modes: 6, bt: 3, tx: 2, blend: 8 }, E { modes: 12, bt: 3, tx: 12, blend: 12 }][k.min(3)]
-}
-
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("エラー: {e}");
+    let r = run();
+    fvc2::prof::report();
+    if let Err(e) = r {
+        eprintln!("error: {e}");
         std::process::exit(1);
     }
 }
 
 fn run() -> R<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    match a.first().map(|s| s.as_str()) {
-        Some("enc") if a.len() >= 3 => enc(&a[1], &a[2], &a[3..]),
-        Some("dec") if a.len() == 3 => dec(&a[1], &a[2]),
-        Some("train") if a.len() >= 3 => train(&a[1], &a[2..]),
-        Some("dump") if a.len() >= 3 => dump(&a[1], &a[2..]),
-        _ => Err(USAGE.into()),
+    if a.is_empty() || a.iter().any(|s| s == "-h" || s == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    match a[0].as_str() {
+        "enc" => enc(&a[1..]),
+        "dec" => dec(&a[1..]),
+        "info" if a.len() == 2 => info(&a[1]),
+        "train" if a.len() >= 3 => train(&a[1], &a[2..]),
+        "dump" if a.len() >= 3 => dump(&a[1], &a[2..]),
+        s => Err(format!("unknown command or missing arguments: {s} (try --help)").into()),
     }
 }
 
-/// フィルターの学習用: (大きさ, qp, 原画, 復元画像, ブロック境界) を書き出す。
-fn dump(out: &str, a: &[String]) -> R<()> {
-    let o = opts(a)?;
-    let qps: Vec<i32> = std::env::var("FVC2_QPS")?.split(',').map(|v| v.parse().unwrap()).collect();
-    let jobs: Vec<(&String, i32)> = o.pos.iter().flat_map(|p| qps.iter().map(move |&q| (p, q))).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let w = std::sync::Mutex::new(BufWriter::new(File::create(out)?));
-    std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
-            s.spawn(|| loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&(p, q)) = jobs.get(k) else { break };
-                let f = rgb_to_frame(&read_ppm(BufReader::new(File::open(p).unwrap())).unwrap());
-                let f = f.resized(f.p[0].w / 8 * 8, f.p[0].h / 8 * 8);
-                let mut cfg = o.cfg.clone();
-                cfg.par = false;
-                let (rec, un) = encode_raw(&f, &cfg, q, Model::pretrained());
-                let mut b: Vec<u8> = vec![];
-                for v in [f.p[0].w as i32, f.p[0].h as i32, q] {
-                    b.extend(v.to_le_bytes());
-                }
-                for g in [&f, &rec] {
-                    for p in &g.p {
-                        b.extend(p.v.iter().flat_map(|v| v.to_le_bytes()));
-                    }
-                }
-                b.extend(un.v.iter().flat_map(|u| [u.lw, u.lh, u.nb[0], u.mode]));
-                w.lock().unwrap().write_all(&b).unwrap();
-            });
-        }
-    });
-    Ok(())
-}
-
+#[derive(Default)]
 struct Opt {
-    cfg: Config,
+    preset: Option<String>,
+    qp: Option<i32>,
+    filter: Option<u8>,
+    cqp: Option<i32>,
+    lambda: Option<f32>,
+    keyint: Option<usize>,
+    gop: Option<usize>,
     target: Option<usize>,
-    frames: usize,
+    frames: Option<usize>,
+    seek: usize,
     quiet: bool,
+    verbose: bool,
+    no_psnr: bool,
     pos: Vec<String>,
 }
 
+const PRESETS: [&str; 7] = ["ultrafast", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
+
 fn opts(a: &[String]) -> R<Opt> {
-    let mut o = Opt { cfg: Config::default(), target: None, frames: usize::MAX, quiet: false, pos: vec![] };
+    let mut o = Opt::default();
     let mut it = a.iter();
     while let Some(k) = it.next() {
-        let mut v = || it.next().ok_or(format!("{k} に値がありません"));
+        let mut v = || it.next().ok_or(format!("{k} needs a value"));
+        fn num<T: std::str::FromStr>(k: &str, s: &str) -> R<T> {
+            s.parse().map_err(|_| format!("invalid value for {k}: {s}").into())
+        }
         match k.as_str() {
-            "-q" => o.cfg.qp = v()?.parse()?,
-            "--target-bytes" => o.target = Some(v()?.parse()?),
-            "--effort" => o.cfg.effort = effort(v()?.parse()?),
-            "--frames" => o.frames = v()?.parse()?,
-            "--keyint" => o.cfg.keyint = v()?.parse()?,
-            "--cqp" => o.cfg.cqp_off = v()?.parse()?,
-            "--lambda" => o.cfg.lambda = v()?.parse()?,
-            "--cw" => o.cfg.chroma_weight = v()?.parse()?,
-            "--no-dirtx" => o.cfg.dirtx = false,
-            "--blend" => o.cfg.effort.blend = v()?.parse()?,
-            "--no-filter" => o.cfg.filter = false,
+            "-q" | "--qp" => {
+                let q = num(k, v()?)?;
+                if !(0..=127).contains(&q) {
+                    return Err("--qp must be between 0 and 127".into());
+                }
+                o.qp = Some(q);
+            }
+            "-p" | "--preset" => {
+                let p = v()?;
+                if !PRESETS.contains(&p.as_str()) {
+                    return Err(format!("unknown preset {p} (choose from: {})", PRESETS.join(", ")).into());
+                }
+                o.preset = Some(p.clone());
+            }
+            "--filter" => {
+                o.filter = Some(match v()?.as_str() {
+                    "none" => 0,
+                    "learned" => 1,
+                    "deblock" => 2,
+                    s => return Err(format!("unknown filter {s} (none, deblock, learned)").into()),
+                })
+            }
+            "--cqp" => o.cqp = Some(num(k, v()?)?),
+            "--lambda" => o.lambda = Some(num(k, v()?)?),
+            "--keyint" => o.keyint = Some(num(k, v()?)?),
+            "--gop" => {
+                o.gop = Some(num(k, v()?)?);
+                if !matches!(o.gop, Some(1 | 2 | 4 | 8)) {
+                    return Err("--gop must be 1, 2, 4 or 8".into());
+                }
+            }
+            "--target-bytes" => o.target = Some(num(k, v()?)?),
+            "--frames" => o.frames = Some(num(k, v()?)?),
+            "--seek" => o.seek = num(k, v()?)?,
+            "-v" | "--verbose" => o.verbose = true,
             "--quiet" => o.quiet = true,
-            s if s.starts_with('-') => return Err(format!("不明なオプション {s}\n{USAGE}").into()),
+            "--no-psnr" => o.no_psnr = true,
+            s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s} (try --help)").into()),
             s => o.pos.push(s.to_string()),
         }
     }
     Ok(o)
 }
 
-fn enc(i: &str, out: &str, rest: &[String]) -> R<()> {
-    let o = opts(rest)?;
-    let t0 = std::time::Instant::now();
-    if i.ends_with(".y4m") {
-        let mut y = Y4m::open(BufReader::new(File::open(i)?))?;
-        let mut w = BufWriter::new(File::create(out)?);
-        let hd = seq_header(y.w, y.h, y.fps);
-        w.write_all(&hd)?;
-        let mut e = Encoder::new(y.w, y.h, o.cfg);
-        let (mut n, mut tot, mut ps) = (0, hd.len(), 0.0);
-        while let Some(f) = if n < o.frames { y.next()? } else { None } {
-            let c = e.frame(&f);
-            w.write_all(&c.data)?;
-            let p = psnr8(&f.p[0], &c.rec.p[0]);
-            if !o.quiet {
-                println!("{n} {:?} {} B  Y {p:.2} dB", c.ty, c.data.len());
-            }
-            n += 1;
-            tot += c.data.len();
-            ps += p;
-        }
-        w.flush()?;
-        let s = t0.elapsed().as_secs_f64();
-        println!("{n} フレーム  {tot} B  平均 Y {:.3} dB  {:.2} fps", ps / n.max(1) as f64, n as f64 / s);
-        return Ok(());
-    }
-    let rgb = read_ppm(BufReader::new(File::open(i)?))?;
-    let f = rgb_to_frame(&rgb);
-    let (d, rec, qp, stat) = if let Some(t) = o.target {
-        let (d, r, q) = encode_still_target(&f, &o.cfg, t);
-        (d, r, q, None)
-    } else {
-        let mut e = Encoder::new(f.p[0].w, f.p[0].h, o.cfg.clone());
-        let c = e.frame(&f);
-        let mut d = seq_header(f.p[0].w, f.p[0].h, (0, 1));
-        d.extend(&c.data);
-        (d, c.rec, o.cfg.qp, Some(e.stat))
+fn config(o: &Opt, video: bool) -> (Config, String) {
+    let name = o.preset.clone().unwrap_or(if video { "fast" } else { "slower" }.into());
+    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false };
+    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true };
+    let (effort, fast) = match name.as_str() {
+        "ultrafast" => (quick, Some(FastCfg { subpel: 0, small: false, ref2: true, round: 0.28, quiet: 0.07, rdoq: false, satd: false })),
+        "fast" => (quick, Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.07, rdoq: false, satd: true })),
+        "medium" => (quick, Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, rdoq: true, satd: true })),
+        "slow" => (e(2, 0, 0, 0), None),
+        "slower" => (e(3, 2, 1, 5), None),
+        "veryslow" => (e(6, 3, 2, 8), None),
+        _ => (e(12, 3, 12, 12), None),
     };
-    std::fs::write(out, &d)?;
-    println!(
-        "{} B  qp {qp}  Y {:.3}  U {:.2}  V {:.2}  RGB {:.3} dB  {:.1} 秒",
-        d.len(), psnr8(&f.p[0], &rec.p[0]), psnr8(&f.p[1], &rec.p[1]), psnr8(&f.p[2], &rec.p[2]),
-        psnr_rgb(&rgb, &frame_to_rgb(&rec)), t0.elapsed().as_secs_f64()
-    );
-    if let (Some(s), false) = (stat, o.quiet) {
-        let n = [Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt, Cls::Blend, Cls::Mode2, Cls::Angle2];
-        println!("  内訳 [B]: {}", n.iter().map(|c| format!("{c:?} {:.0}", s[*c as usize] / 8.0)).collect::<Vec<_>>().join("  "));
+    let d = Config::default();
+    let c = Config {
+        qp: o.qp.unwrap_or(64),
+        cqp_off: o.cqp.unwrap_or(d.cqp_off),
+        effort,
+        lambda: o.lambda.unwrap_or(d.lambda),
+        filter: o.filter.unwrap_or(if fast.is_some() { 2 } else { 1 }),
+        keyint: o.keyint.unwrap_or(250),
+        fast,
+        gop: if video { o.gop.unwrap_or(8) } else { 1 },
+        qp_off: if video { [-5, 4, 7, 9] } else { [0; 4] },
+        ..d
+    };
+    (c, name)
+}
+
+const FILTERS: [&str; 3] = ["none", "learned", "deblock"];
+
+fn describe(c: &Config, name: &str) {
+    let e = &c.effort;
+    match &c.fast {
+        Some(f) => println!(
+            "Preset : {name} (real-time path: min block {}, sub-pel passes {}, {} reference frame{})",
+            if f.small { "8x8" } else { "16x16" }, f.subpel, if f.ref2 { 2 } else { 1 }, if f.ref2 { "s" } else { "" }
+        ),
+        None => println!("Preset : {name} (full search: {} modes, rectangle depth {}, blend {}, directional DCT {})", e.modes, e.bt, e.blend, e.tx),
     }
+    println!(
+        "Coding : qp {} (step {:.2}), chroma {:+}, lambda {}, loop filter: {}, threads {}",
+        c.qp, fvc2::residual::step(c.qp) as f64 / 64.0, c.cqp_off, c.lambda, FILTERS[c.filter as usize],
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    );
+}
+
+const NAMES: [(&str, &[Cls]); 6] = [
+    ("partition", &[Cls::Split]),
+    ("prediction", &[Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Inter, Cls::Blend, Cls::Mode2, Cls::Angle2]),
+    ("motion", &[Cls::Mvd]),
+    ("bands+pulses", &[Cls::Bands, Cls::K]),
+    ("coefficients", &[Cls::Zero, Cls::Mag]),
+    ("signs", &[Cls::Sign]),
+];
+
+fn breakdown(s: &[f64; CLASSES.len()]) {
+    let t: f64 = s.iter().sum::<f64>().max(1.0);
+    let v: Vec<String> = NAMES.iter().map(|(n, c)| format!("{n} {:.1}%", c.iter().map(|&c| s[c as usize]).sum::<f64>() / t * 100.0)).collect();
+    println!("Bits   : {}", v.join(", "));
+}
+
+fn hms(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+fn size(b: usize) -> String {
+    if b < 10_000 { format!("{b} bytes") } else if b < 10_000_000 { format!("{:.1} KiB", b as f64 / 1024.0) } else { format!("{:.2} MiB", b as f64 / 1048576.0) }
+}
+
+fn enc(a: &[String]) -> R<()> {
+    let o = opts(a)?;
+    let [input, output] = o.pos.as_slice() else { return Err("enc needs an input and an output file".into()) };
+    if input != "-" && !input.ends_with(".y4m") {
+        return enc_still(input, output, &o);
+    }
+    let bytes = if input == "-" { 0 } else { std::fs::metadata(input)?.len() as usize };
+    let r: Box<dyn BufRead + Send> = if input == "-" { Box::new(BufReader::with_capacity(1 << 20, std::io::stdin())) } else { Box::new(BufReader::with_capacity(1 << 20, File::open(input)?)) };
+    let y = Y4m::open(r)?;
+    if o.target.is_some() {
+        return Err("--target-bytes works with still images only".into());
+    }
+    let (cfg, name) = config(&o, true);
+    let (w, h, fps) = (y.w, y.h, y.fps);
+    let raw = w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
+    let rate = fps.0 as f64 / fps.1.max(1) as f64;
+    let total = (bytes / (raw + 6)).saturating_sub(o.seek).min(o.frames.unwrap_or(usize::MAX));
+    if !o.quiet {
+        println!("FVC2 encoder {}", env!("CARGO_PKG_VERSION"));
+        println!("Input  : {input}  {w}x{h}  {rate:.3} fps  4:2:0 8-bit{}", if total > 0 { format!("  {total} frames ({})", hms(total as f64 / rate)) } else { String::new() });
+        println!("Output : {output}");
+        describe(&cfg, &name);
+        println!("GOP    : I every {} frames, group of {}, qp offsets I {:+} / B {:?}", if cfg.keyint > 0 { cfg.keyint.to_string() } else { "-".into() }, cfg.gop, cfg.qp_off[0], &cfg.qp_off[1..]);
+    }
+    let mut out = BufWriter::new(File::create(output)?);
+    let hd = seq_header(w, h, fps);
+    out.write_all(&hd)?;
+    let t0 = Instant::now();
+    // 読み込みは別スレッド
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let (seek, max) = (o.seek, o.frames.unwrap_or(usize::MAX));
+    let reader = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut y = y;
+        for i in 0.. {
+            if i >= seek.saturating_add(max) {
+                break;
+            }
+            match y.next()? {
+                Some(f) if i >= seek => {
+                    if tx.send(f).is_err() {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok(())
+    });
+    let mut e = Encoder::new(w, h, cfg);
+    let mut st = Stats { bytes: hd.len(), rate, total, w, h, raw, t0, last: t0, tty: std::io::stdout().is_terminal(), ..Stats::default_at(t0) };
+    let mut wait = std::collections::BTreeMap::new();
+    let mut n = 0;
+    let mut end = false;
+    while !end {
+        let v = match rx.recv() {
+            Ok(f) => {
+                let v = e.push(&f);
+                wait.insert(n, f);
+                n += 1;
+                v
+            }
+            Err(_) => {
+                end = true;
+                e.flush()
+            }
+        };
+        for c in v {
+            out.write_all(&c.data)?;
+            st.add(&c, &wait.remove(&c.poc).unwrap(), &o);
+        }
+    }
+    reader.join().unwrap()?;
+    out.flush()?;
+    if st.n == 0 {
+        return Err("no frames to encode".into());
+    }
+    st.summary(&o);
     Ok(())
 }
 
-fn dec(i: &str, out: &str) -> R<()> {
+struct Stats {
+    n: usize,
+    bytes: usize,
+    total: usize,
+    rate: f64,
+    w: usize,
+    h: usize,
+    raw: usize,
+    t0: Instant,
+    last: Instant,
+    tty: bool,
+    ty: [(usize, usize, f64, f64); 4], // 数, バイト, qp の和, PSNR の和
+    sse: [f64; 3],
+    stat: [f64; CLASSES.len()],
+}
+
+impl Stats {
+    fn default_at(t: Instant) -> Self {
+        Stats { n: 0, bytes: 0, total: 0, rate: 0.0, w: 0, h: 0, raw: 0, t0: t, last: t, tty: false, ty: [(0, 0, 0.0, 0.0); 4], sse: [0.0; 3], stat: [0.0; CLASSES.len()] }
+    }
+    fn kbps(&self) -> f64 {
+        self.bytes as f64 * 8.0 * self.rate / self.n.max(1) as f64 / 1000.0
+    }
+    fn add(&mut self, c: &Coded, f: &Frame, o: &Opt) {
+        let p: Vec<f64> = if o.no_psnr {
+            vec![]
+        } else {
+            (0..3)
+                .map(|i| {
+                    let e = sse8(&f.p[i], &c.rec.f.p[i]);
+                    self.sse[i] += e;
+                    psnr(e, f.p[i].v.len() as f64)
+                })
+                .collect()
+        };
+        let t = &mut self.ty[c.ty as usize];
+        *t = (t.0 + 1, t.1 + c.data.len(), t.2 + c.qp as f64, t.3 + p.first().unwrap_or(&0.0));
+        for (a, b) in self.stat.iter_mut().zip(&c.stat) {
+            *a += b;
+        }
+        self.bytes += c.data.len();
+        self.n += 1;
+        if o.quiet {
+            return;
+        }
+        let fps = self.n as f64 / self.t0.elapsed().as_secs_f64();
+        if o.verbose {
+            let q = if p.is_empty() { String::new() } else { format!("  PSNR Y {:6.2} U {:6.2} V {:6.2}", p[0], p[1], p[2]) };
+            println!("frame {:5}  {:<4}  qp {:3}  {:8} bytes{q}  {:7.1} kbps  {fps:6.1} fps", c.poc, tname(c.ty), c.qp, c.data.len(), self.kbps());
+        } else if self.tty && self.last.elapsed().as_millis() > 200 {
+            self.last = Instant::now();
+            let left = if self.total > 0 { format!("[{:5.1}%] {}/{}", self.n as f64 * 100.0 / self.total as f64, self.n, self.total) } else { format!("{}", self.n) };
+            let eta = if self.total > self.n { format!("  eta {}", hms((self.total - self.n) as f64 / fps)) } else { String::new() };
+            let q = p.first().map_or(String::new(), |p| format!("  Y {p:.2} dB"));
+            print!("\r{left} frames  {fps:.1} fps  {:.1} kbps  {}{q}{eta}    ", self.kbps(), size(self.bytes));
+            let _ = std::io::stdout().flush();
+        }
+    }
+    fn summary(&self, o: &Opt) {
+        let s = self.t0.elapsed().as_secs_f64();
+        let nf = self.n as f64;
+        if self.tty && !o.verbose && !o.quiet {
+            print!("\r{:90}\r", "");
+        }
+        if !o.quiet {
+            println!();
+            for t in [FrameType::I, FrameType::P, FrameType::B, FrameType::Copy] {
+                let (n, b, q, p) = self.ty[t as usize];
+                if n > 0 {
+                    let ps = if o.no_psnr { String::new() } else { format!("   avg PSNR Y {:.2} dB", p / n as f64) };
+                    println!("{:<7}: {n:5} frames   avg qp {:5.1}   avg size {:9.1} bytes{ps}", tname(t), q / n as f64, b as f64 / n as f64);
+                }
+            }
+            breakdown(&self.stat);
+            let bpp = self.bytes as f64 * 8.0 / (nf * (self.w * self.h) as f64);
+            println!("Size   : {}  ({:.1}:1, {bpp:.4} bits/pixel)", size(self.bytes), self.raw as f64 * nf / self.bytes as f64);
+            if !o.no_psnr {
+                let c = (self.w.div_ceil(2) * self.h.div_ceil(2)) as f64;
+                println!("PSNR   : Y {:.3}  U {:.3}  V {:.3} dB (global), Y {:.3} dB (frame average)", psnr(self.sse[0] / nf, (self.w * self.h) as f64), psnr(self.sse[1] / nf, c), psnr(self.sse[2] / nf, c), self.ty.iter().map(|t| t.3).sum::<f64>() / nf);
+            }
+            println!("Encoded {} frames in {:.2} s: {:.2} fps, {:.2} kbps", self.n, s, nf / s, self.kbps());
+        }
+    }
+}
+
+fn tname(t: FrameType) -> &'static str {
+    match t {
+        FrameType::I => "I",
+        FrameType::P => "P",
+        FrameType::B => "B",
+        FrameType::Copy => "COPY",
+    }
+}
+
+fn enc_still(input: &str, output: &str, o: &Opt) -> R<()> {
+    let rgb = read_ppm(BufReader::new(File::open(input)?))?;
+    let f = rgb_to_frame(&rgb);
+    let (cfg, name) = config(o, false);
+    if !o.quiet {
+        println!("FVC2 encoder {}", env!("CARGO_PKG_VERSION"));
+        println!("Input  : {input}  {}x{}  RGB 8-bit still image", rgb.w, rgb.h);
+        println!("Output : {output}{}", o.target.map_or(String::new(), |t| format!("  (target {t} bytes)")));
+        describe(&cfg, &name);
+    }
+    let t0 = Instant::now();
+    let (d, rec, qp, stat) = if let Some(t) = o.target {
+        encode_still_target(&f, &cfg, t)
+    } else {
+        let c = encode_still(&f, &cfg);
+        let mut d = seq_header(rgb.w, rgb.h, (0, 1));
+        d.extend(&c.data);
+        (d, c.rec.f.resized(rgb.w, rgb.h), c.qp, c.stat)
+    };
+    std::fs::write(output, &d)?;
+    if let Some(t) = o.target.filter(|&t| d.len() > t) {
+        eprintln!("warning: could not reach {t} bytes, wrote {}", d.len());
+    }
+    if o.quiet {
+        return Ok(());
+    }
+    breakdown(&stat);
+    println!("Size   : {} bytes  (qp {qp}, {:.4} bits/pixel, {:.0}:1)", d.len(), d.len() as f64 * 8.0 / (rgb.w * rgb.h) as f64, rgb.d.len() as f64 / d.len() as f64);
+    if !o.no_psnr {
+        println!("PSNR   : Y {:.3}  U {:.3}  V {:.3}  RGB {:.3} dB", psnr8(&f.p[0], &rec.p[0]), psnr8(&f.p[1], &rec.p[1]), psnr8(&f.p[2], &rec.p[2]), psnr_rgb(&rgb, &frame_to_rgb(&rec)));
+    }
+    println!("Time   : {:.2} s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn dec(a: &[String]) -> R<()> {
+    let o = opts(a)?;
+    let [i, out] = o.pos.as_slice() else { return Err("dec needs an input and an output file".into()) };
     let b = std::fs::read(i)?;
     let mut d = Decoder::new(&b)?;
-    let mut w = BufWriter::new(File::create(out)?);
-    let y4m = out.ends_with(".y4m");
+    let quiet = o.quiet || out == "-";
+    let mut w: Box<dyn Write> = if out == "-" { Box::new(BufWriter::new(std::io::stdout())) } else { Box::new(BufWriter::with_capacity(1 << 20, File::create(out)?)) };
+    let y4m = out == "-" || out.ends_with(".y4m");
+    if !quiet {
+        println!("FVC2 decoder {}", env!("CARGO_PKG_VERSION"));
+        println!("Input  : {i}  {}x{}  {}", d.w, d.h, size(b.len()));
+        println!("Output : {out}");
+    }
     if y4m {
         let f = if d.fps.0 == 0 { (1, 1) } else { d.fps };
         writeln!(w, "YUV4MPEG2 W{} H{} F{}:{} Ip A1:1 C420jpeg", d.w, d.h, f.0, f.1)?;
     }
+    let t0 = Instant::now();
+    let mut n = 0;
+    let mut last = t0;
+    let tty = std::io::stdout().is_terminal();
     while let Some(f) = d.next()? {
+        n += 1;
         if y4m {
             w.write_all(b"FRAME\n")?;
             w.write_all(&f.to_yuv420())?;
@@ -180,52 +449,132 @@ fn dec(i: &str, out: &str) -> R<()> {
             write_ppm(&mut w, &frame_to_rgb(&f))?;
             break;
         }
+        if !quiet && tty && last.elapsed().as_millis() > 200 {
+            last = Instant::now();
+            print!("\r{n} frames  {:.1} fps    ", n as f64 / t0.elapsed().as_secs_f64());
+            let _ = std::io::stdout().flush();
+        }
     }
     w.flush()?;
+    if !quiet {
+        let s = t0.elapsed().as_secs_f64();
+        println!("{}Decoded {n} frame{} in {s:.2} s: {:.2} fps", if tty { "\r" } else { "" }, if n == 1 { "" } else { "s" }, n as f64 / s);
+    }
     Ok(())
 }
 
-/// 学習画像を実際に符号化し、その統計で確率モデルの初期値を作る。
-/// 1 周ごとに、前の周のモデルで決めた符号化結果から作り直す。
+fn info(p: &str) -> R<()> {
+    let mut b = vec![];
+    File::open(p)?.read_to_end(&mut b)?;
+    let d = Decoder::new(&b)?;
+    println!("{p}: {}x{}, {} fps, {}", d.w, d.h, if d.fps.0 == 0 { "still, 0".into() } else { format!("{:.3}", d.fps.0 as f64 / d.fps.1.max(1) as f64) }, size(b.len()));
+    println!("frame  type  ref   qp  filter     bytes");
+    for f in d.frames()? {
+        println!("{:5}  {:<4}  {:<3}  {:3}  {:<8}  {:6}", f.poc, tname(f.ty), if f.refd { "yes" } else { "" }, f.qp, FILTERS.get(f.filter as usize).unwrap_or(&"?"), f.bytes);
+    }
+    Ok(())
+}
+
+fn load(p: &str) -> R<Frame> {
+    let f = rgb_to_frame(&read_ppm(BufReader::new(File::open(p)?))?);
+    Ok(f.resized(f.p[0].w / 8 * 8, f.p[0].h / 8 * 8))
+}
+
+fn env_list(k: &str, d: &[i32]) -> Vec<i32> {
+    std::env::var(k).ok().map(|s| s.split(',').map(|v| v.parse().expect(k)).collect()).unwrap_or(d.to_vec())
+}
+
+fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new((0..n).map(|_| None).collect::<Vec<Option<T>>>());
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            s.spawn(|| loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let r = f(k);
+                out.lock().unwrap()[k] = Some(r);
+            });
+        }
+    });
+    out.into_inner().unwrap().into_iter().map(|v| v.unwrap()).collect()
+}
+
+/// フィルターの学習用: (大きさ, qp, 原画, 復元画像, ブロック情報) を書き出す。
+fn dump(out: &str, a: &[String]) -> R<()> {
+    let o = opts(a)?;
+    let (cfg, _) = config(&o, false);
+    let qps = env_list("FVC2_QPS", &[80]);
+    let w = std::sync::Mutex::new(BufWriter::new(File::create(out)?));
+    parallel(o.pos.len() * qps.len(), |k| {
+        let (f, q) = (load(&o.pos[k / qps.len()]).unwrap(), qps[k % qps.len()]);
+        let (_, _, rec, un) = encode_trace(&f, &Config { par: false, ..cfg.clone() }, q, Model::pretrained());
+        let mut b: Vec<u8> = vec![];
+        for v in [f.p[0].w as i32, f.p[0].h as i32, q] {
+            b.extend(v.to_le_bytes());
+        }
+        for p in f.p.iter().chain(&rec.p) {
+            b.extend(p.v.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        b.extend(un.v.iter().flat_map(|u| [u.lw, u.lh, u.nb[0], u.mode]));
+        w.lock().unwrap().write_all(&b).unwrap();
+    });
+    Ok(())
+}
+
+/// 学習用の画像 (.ppm) と動画 (.y4m) を実際に符号化し、その統計で確率モデルの初期値を作る。
 fn train(out: &str, a: &[String]) -> R<()> {
     let o = opts(a)?;
-    let fr: Vec<Frame> = o.pos.iter().map(|p| Ok(rgb_to_frame(&read_ppm(BufReader::new(File::open(p)?))?))).collect::<R<_>>()?;
-    let qps: Vec<i32> = std::env::var("FVC2_QPS").ok().map(|s| s.split(',').map(|v| v.parse().unwrap()).collect()).unwrap_or(vec![44, 50, 56]);
-    let rounds: usize = std::env::var("FVC2_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let qps = env_list("FVC2_QPS", &[76, 86]);
+    let vq = env_list("FVC2_VQPS", &[56, 68, 80]);
+    let rounds = env_list("FVC2_ROUNDS", &[2])[0];
+    if let Some(p) = o.pos.iter().find(|p| !std::path::Path::new(p).is_file()) {
+        return Err(format!("no such file: {p}").into());
+    }
     let mut cur = Model::blank();
     if let Ok(b) = std::fs::read(out) {
         cur.load(&b);
     }
-    let jobs: Vec<(usize, i32)> = (0..fr.len()).flat_map(|i| qps.iter().map(move |&q| (i, q))).collect();
+    let jobs: Vec<(&String, i32)> = o.pos.iter().flat_map(|p| if p.ends_with(".y4m") { &vq } else { &qps }.iter().map(move |&q| (p, q))).collect();
     for r in 0..rounds {
-        // 探索は固定モデルで並列に行い、復号しながら 1 つのモデルを順に更新する
         let mut search = cur.clone();
         search.set_runtime();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let res = std::sync::Mutex::new(vec![None; jobs.len()]);
-        std::thread::scope(|s| {
-            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
-                s.spawn(|| loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(i, q)) = jobs.get(k) else { break };
-                    let f = fr[i].resized(fr[i].p[0].w / 8 * 8, fr[i].p[0].h / 8 * 8);
-                    let trace = encode_trace(&f, &o.cfg, q, search.clone());
-                    res.lock().unwrap()[k] = Some(trace);
-                });
+        let res = parallel(jobs.len(), |k| {
+            let (p, q) = jobs[k];
+            if p.ends_with(".y4m") {
+                let mut y = Y4m::open(BufReader::new(File::open(p).unwrap())).unwrap();
+                let vo = Opt { preset: Some(["fast", "medium"][k % 2].into()), qp: Some(q), ..Opt::default() };
+                let mut e = Encoder::new(y.w, y.h, config(&vo, true).0);
+                e.record = true;
+                let mut v = vec![];
+                for _ in 0..o.frames.unwrap_or(40) {
+                    let Some(f) = y.next().unwrap() else { break };
+                    v.extend(e.push(&f));
+                }
+                v.extend(e.flush());
+                v.into_iter().filter(|c| matches!(c.ty, FrameType::P | FrameType::B)).map(|c| (c.trace.unwrap(), c.stat.iter().sum::<f64>())).collect()
+            } else {
+                let (t, b, ..) = encode_trace(&load(p).unwrap(), &Config { par: false, ..config(&o, false).0 }, q, search.clone());
+                vec![(t, b)]
             }
         });
-        let res = res.into_inner().unwrap();
-        let bits: f64 = res.iter().map(|t| t.as_ref().unwrap().1).sum();
+        let bits = |v: bool| -> f64 { res.iter().zip(&jobs).filter(|(_, j)| j.0.ends_with(".y4m") == v).flat_map(|(r, _)| r).map(|t| t.1).sum::<f64>() / 8.0 };
+        println!("round {r}: stills {:.0} bytes, P frames {:.0} bytes", bits(false), bits(true));
+        // 並びの偏りを避けるため、順を混ぜて 2 周
+        let mut all: Vec<&(fvc2::entropy::Trace, f64)> = res.iter().flatten().collect();
+        let mut s = 1u64;
         let mut m = Model::blank();
-        // 並びの偏りを避けるため、画像の順を混ぜて 2 周
-        for (pass, lr) in [(0usize, 6), (1, 2)] {
-            m.lr = lr;
-            for k in 0..jobs.len() {
-                m.replay(&res[(k * 37 + pass * 11) % jobs.len()].as_ref().unwrap().0);
+        for lr in [6, 2] {
+            for i in (1..all.len()).rev() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                all.swap(i, (s >> 33) as usize % (i + 1));
             }
+            m.lr = lr;
+            all.iter().for_each(|t| m.replay(&t.0));
         }
         std::fs::write(out, m.save())?;
-        println!("周 {r}: {:.0} B (この周の探索での合計)", bits / 8.0);
         cur = m;
     }
     Ok(())
