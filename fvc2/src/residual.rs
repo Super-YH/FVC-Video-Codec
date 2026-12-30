@@ -1,0 +1,331 @@
+//! 残差: 係数をバンドに分け、各バンドをピラミッド格子 (PVQ: L1 ノルム K の整数ベクトル) として符号化する。
+//! バンドごとに K を先に送り、K 個のパルスの置き場所を文脈混合で送る。利得は K × 量子化幅で決まる。
+use crate::entropy::{Bits, Cls, Cost, Model};
+use crate::transform::{CQ, KEEP};
+use std::sync::OnceLock;
+
+/// バンドの終わり (走査順の係数の個数)。
+pub const ENDS: [usize; 14] = [1, 3, 6, 10, 15, 21, 28, 45, 66, 100, 160, 256, 512, 1024];
+
+#[inline]
+fn lg(n: usize) -> usize {
+    n.trailing_zeros() as usize
+}
+
+pub struct Scan {
+    /// 走査順 -> 係数の位置 (v * kw + u)
+    pub pos: Vec<u16>,
+    pub kw: usize,
+    pub nbands: usize,
+}
+
+/// 低い周波数から順に並べた走査 (縦横比に合わせる)。
+pub fn scan(w: usize, h: usize) -> &'static Scan {
+    static T: OnceLock<Vec<Scan>> = OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut v = vec![];
+        for lh in 2..=8 {
+            for lw in 2..=8 {
+                let (w, h) = (1usize << lw, 1usize << lh);
+                let (kw, kh) = (w.min(KEEP), h.min(KEEP));
+                let mut p: Vec<(usize, usize, u16)> = vec![];
+                for y in 0..kh {
+                    for x in 0..kw {
+                        // 周波数の和 (x/w + y/h) を整数で比べる
+                        let k = (2 * x + 1) * (512 / w) + (2 * y + 1) * (512 / h);
+                        let tie = if (k / 16) % 2 == 0 { x } else { y };
+                        p.push((k, tie, (y * kw + x) as u16));
+                    }
+                }
+                p.sort();
+                let n = p.len();
+                v.push(Scan { pos: p.iter().map(|a| a.2).collect(), kw, nbands: ENDS.iter().position(|&e| e >= n).unwrap() + 1 });
+            }
+        }
+        v
+    });
+    &t[(lg(h) - 2) * 7 + lg(w) - 2]
+}
+
+/// 残差の構文に使う周囲の情報。
+#[derive(Clone, Copy, Default)]
+pub struct ResCtx {
+    pub chroma: bool,
+    /// 左と上のブロックの有効バンド数 (0..=14)。周囲がなければ 15
+    pub nl: u8,
+    pub na: u8,
+    /// 予測の向き: 0 = 平ら, 1 = 横, 2 = 縦, 3 = 斜め, 4 = 動き補償
+    pub cls: u8,
+    /// 色差 V: U の有効バンド数 + 1
+    pub other: u8,
+    /// 変換の向き
+    pub dir: u8,
+}
+
+#[inline]
+fn qb(n: usize) -> u32 {
+    // 個数の対数的な区分 (0..15)
+    match n {
+        0..=4 => n as u32,
+        5..=6 => 5,
+        7..=9 => 6,
+        10..=14 => 7,
+        15..=22 => 8,
+        23..=36 => 9,
+        37..=60 => 10,
+        61..=100 => 11,
+        101..=180 => 12,
+        181..=320 => 13,
+        _ => 14,
+    }
+}
+
+/// 残差の構文。`q` は係数の位置の順 (kw*kh)。復号時は 0 で初期化して渡す。戻り値は有効バンド数。
+pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) -> usize {
+    let sc = scan(w, h);
+    let (lw, lh) = (lg(w), lg(h));
+    let sz = ((lw + lh) / 2 - 2).min(6) as u32; // 0..6
+    let ch = rc.chroma as u32;
+    let shape = if lw > lh { 1 } else { (lw < lh) as u32 * 2 };
+    let dec = s.is_dec();
+    let mut nb = 0usize;
+    if !dec {
+        let last = sc.pos.iter().rposition(|&p| q[p as usize] != 0);
+        nb = last.map_or(0, |l| ENDS.iter().position(|&e| e > l).unwrap() + 1);
+    }
+    let start = |b: usize| if b == 0 { 0 } else { ENDS[b - 1] };
+    let end = |b: usize| ENDS[b].min(sc.pos.len());
+    let cd = rc.cls as u32;
+    let oth = rc.other.min(15) as u32;
+    // 有効バンド数: 単項符号
+    let mut k = 0usize;
+    while k < sc.nbands {
+        let n = k as u32;
+        let (a, b) = (rc.nl.min(rc.na) as u32, rc.nl.max(rc.na) as u32);
+        let m = if b == 15 { a } else { (a + b + 1) / 2 };
+        let ctx = [
+            n | (sz + 7 * ch) << 4 | shape << 8,
+            n | m.min(15) << 4 | ch << 8 | (sz / 2) << 9,
+            n | cd << 4 | sz << 7 | ch << 10,
+            n | oth << 4 | (sz / 2) << 8 | ch << 10,
+        ];
+        if s.bit(Cls::Bands, &ctx, n | ch << 4, (k < nb) as u32) == 0 {
+            break;
+        }
+        k += 1;
+    }
+    let nb = k;
+    let kw = sc.kw as i32;
+    let mut prev = 0u32; // 直前のバンドの密度
+    let mut tot = 0u32;
+    for b in 0..nb {
+        let (st, en) = (start(b), end(b));
+        let min = (b + 1 == nb) as u32;
+        let mut kk: u32 = if dec { 0 } else { sc.pos[st..en].iter().map(|&p| q[p as usize].unsigned_abs()).sum() };
+        // K: 単項符号 + 指数ゴロム
+        let left = (nb - 1 - b).min(7) as u32;
+        let mut v = min;
+        loop {
+            let n = (v - min).min(15);
+            if v - min >= 24 {
+                // 大きい値は指数ゴロム (0 次)
+                let r = if dec { 0 } else { kk - v };
+                let mut l = 0u32;
+                while l < 20 && s.bit(Cls::K, &[8176 + l.min(15), 8176 + l.min(15), 8176, 8176, 8176], 127, (!dec && (r + 1) >> (l + 1) != 0) as u32) != 0 {
+                    l += 1;
+                }
+                let mut x = 1u32;
+                for i in (0..l).rev() {
+                    x = x << 1 | s.bit(Cls::K, &[8160, 8160, 8160, 8160, 8160], 126, ((r + 1) >> i) & 1);
+                }
+                v += x - 1;
+                break;
+            }
+            let ctx = [
+                n | (b as u32) << 4 | (sz + 7 * ch) << 8 | min << 12,
+                n | prev.min(7) << 4 | left << 7 | min << 10 | ch << 11,
+                n | (b as u32) << 4 | cd << 8 | min << 11,
+                n | (b as u32) << 4 | tot.min(15) << 8 | ch << 12,
+                n | rc.nl.max(rc.na).min(15) as u32 * 16 | (b.min(7) as u32) << 8 | min << 11 | ch << 12,
+            ];
+            if s.bit(Cls::K, &ctx, (b.min(7) as u32) | n.min(3) << 3 | min << 5, (!dec && kk > v) as u32) == 0 {
+                break;
+            }
+            v += 1;
+        }
+        if dec {
+            kk = v;
+        }
+        tot += kk;
+        prev = (kk * 4).div_ceil((en - st) as u32);
+        let mut rem = kk;
+        let mut i = st;
+        while rem > 0 && i < en {
+            let p = sc.pos[i] as i32;
+            let (u, v) = (p % kw, p / kw);
+            let mut m = if dec { 0 } else { q[p as usize].unsigned_abs() };
+            let rest = en - i;
+            let g = |du: i32, dv: i32, q: &[i32]| if u >= du && v >= dv { q[(p - du - dv * kw) as usize].unsigned_abs().min(3) } else { 0 };
+            if rest == 1 {
+                m = rem;
+            } else {
+                let (nu, nv) = (g(1, 0, q), g(0, 1, q));
+                let nd = g(1, 1, q) + g(2, 0, q) + g(0, 2, q);
+                let r = rem.min(8) - 1;
+                let near = (nu * 2 + nv * 2 + nd).min(15);
+                let ctx = [
+                    (i as u32).min(127) | r.min(3) << 7 | sz << 9 | ch << 12,
+                    near | r << 4 | qb(rest) << 7 | ch << 11,
+                    (u.min(15) as u32) | (v.min(15) as u32) << 4 | cd << 8 | ch << 11 | r.min(1) << 12,
+                    r | qb(rest) << 3 | qb(en - st) << 7 | ch << 11,
+                    nu | nv << 2 | nd.min(7) << 4 | r.min(3) << 7 | qb(rest) << 9 | ch << 13,
+                    (u.min(7) as u32) | (v.min(7) as u32) << 3 | (rc.dir as u32) << 6 | shape << 9 | sz << 11,
+                ];
+                let z = s.bit(Cls::Zero, &ctx, qb(rest) | r.min(7) << 4 | ch << 7, (m != 0) as u32);
+                if z == 0 {
+                    i += 1;
+                    continue;
+                }
+                // 大きさ: 残りのパルス数で打ち切る
+                let mut a = 1u32;
+                while a < rem {
+                    let n = a.min(15) - 1;
+                    let ctx = [
+                        n | (rem - a).min(15) << 4 | ch << 8,
+                        n | (b as u32) << 4 | ch << 8,
+                        n | near << 4 | ch << 8,
+                        n | qb(rest) << 4 | (rem - a).min(7) << 8 | ch << 11,
+                    ];
+                    if s.bit(Cls::Mag, &ctx, n | ch << 4, (m > a) as u32) == 0 {
+                        break;
+                    }
+                    a += 1;
+                }
+                m = a;
+            }
+            let neg = {
+                let e = (i as u32).min(3);
+                let c = e | cd << 2 | ch << 5;
+                s.bit(Cls::Sign, &[c, e | (rc.dir as u32) << 2 | ch << 5], ch, (!dec && q[p as usize] < 0) as u32)
+            };
+            if dec {
+                q[p as usize] = if neg != 0 { -(m.min(1 << 20) as i32) } else { m.min(1 << 20) as i32 };
+            }
+            rem = rem.saturating_sub(m);
+            i += 1;
+        }
+    }
+    nb
+}
+
+/// 量子化幅 (小数 `CQ` ビット、10 ビット画素の直交変換の領域)。qp が 8 増えると 2 倍。
+pub fn step(qp: i32) -> i32 {
+    const T: [i32; 8] = [256, 279, 304, 332, 362, 395, 431, 470];
+    let q = qp.clamp(0, 127);
+    ((T[(q & 7) as usize] as i64) << (q >> 3) >> 6).max(1) as i32
+}
+
+/// 逆量子化: |q| = 1 は分布の重心に合わせて少し内側に置く。
+#[inline]
+pub fn dequant(q: i32, st: i32) -> i32 {
+    let a = q.unsigned_abs() as i64;
+    let v = match a {
+        0 => 0,
+        1 => 61,
+        _ => a * 64 - 2,
+    };
+    let v = ((v * st as i64 + 32) >> 6).min(1 << 26) as i32;
+    if q < 0 { -v } else { v }
+}
+
+pub struct Quantized {
+    pub q: Vec<i32>,
+    pub bits: f32,
+    /// 変換領域の歪み (残した係数の分だけ。捨てた高域は呼び出し側で足す)
+    pub dist: f32,
+    pub nb: usize,
+}
+
+/// レート歪み最適化量子化。λ は歪み / ビット。
+pub fn quantize(m: &Model, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32, lambda: f32) -> Quantized {
+    let sf = st as f32 / (1 << CQ) as f32;
+    let deq = |q: i32| dequant(q, st) as f32 / (1 << CQ) as f32;
+    let inv = 1.0 / sf;
+    let mut q: Vec<i32> = c.iter().map(|&x| { let a = (x.abs() * inv + 0.38) as i32; if x < 0.0 { -a } else { a } }).collect();
+    let e0: f32 = c.iter().map(|x| x * x).sum();
+    let zero = {
+        let mut z = vec![0; c.len()];
+        let mut s = Cost { m, c: 0.0 };
+        code(&mut s, w, h, rc, &mut z);
+        s.c
+    };
+    let mut nz: Vec<usize> = (0..q.len()).filter(|&i| q[i] != 0).collect();
+    if nz.is_empty() {
+        return Quantized { q, bits: zero, dist: e0, nb: 0 };
+    }
+    let dist = |q: &[i32]| -> f32 { e0 + q.iter().zip(c).filter(|(q, _)| **q != 0).map(|(&q, &x)| (x - deq(q)).powi(2) - x * x).sum::<f32>() };
+    let cost = |q: &mut [i32]| { let mut s = Cost { m, c: 0.0 }; let nb = code(&mut s, w, h, rc, q); (s.c, nb) };
+    let mut d = dist(&q);
+    let (mut b, mut nb) = cost(&mut q);
+    let mut j = d + lambda * b;
+    // 走査の後ろ (高い周波数) から、値を 1 減らす / 0 にする試行を繰り返す
+    let sc = scan(w, h);
+    let mut rank = vec![0u16; q.len()];
+    for (i, &p) in sc.pos.iter().enumerate() {
+        rank[p as usize] = i as u16;
+    }
+    nz.sort_by_key(|&i| std::cmp::Reverse(rank[i]));
+    if nz.len() > 48 {
+        // 係数が多いときは、末尾の切り詰めと小さい係数だけを調べる
+        nz.retain(|&i| c[i].abs() * inv < 1.1);
+        nz.truncate(64);
+    }
+    for pass in 0..2 {
+        let mut ch = false;
+        // 末尾をまとめて切る
+        let mut order: Vec<usize> = (0..q.len()).filter(|&i| q[i] != 0).collect();
+        order.sort_by_key(|&i| rank[i]);
+        if order.len() <= 48 {
+            for cut in (0..order.len()).rev() {
+                let old: Vec<i32> = order[cut..].iter().map(|&i| std::mem::take(&mut q[i])).collect();
+                let d2 = dist(&q);
+                if d2 < j {
+                    let (b2, n2) = cost(&mut q);
+                    if d2 + lambda * b2 < j {
+                        (d, b, nb, j, ch) = (d2, b2, n2, d2 + lambda * b2, true);
+                        continue;
+                    }
+                }
+                for (o, &i) in old.iter().zip(&order[cut..]) {
+                    q[i] = *o;
+                }
+            }
+        }
+        for &i in &nz {
+            if q[i] == 0 {
+                continue;
+            }
+            let o = q[i];
+            let n = o - o.signum();
+            let d2 = d - (c[i] - deq(o)).powi(2) + (c[i] - deq(n)).powi(2);
+            if d2 >= j {
+                continue;
+            }
+            q[i] = n;
+            let (b2, n2) = cost(&mut q);
+            if d2 + lambda * b2 < j {
+                (d, b, nb, j, ch) = (d2, b2, n2, d2 + lambda * b2, true);
+            } else {
+                q[i] = o;
+            }
+        }
+        if !ch || pass == 1 {
+            break;
+        }
+    }
+    if e0 + lambda * zero <= j {
+        q.fill(0);
+        return Quantized { q, bits: zero, dist: e0, nb: 0 };
+    }
+    Quantized { q, bits: b, dist: d, nb }
+}

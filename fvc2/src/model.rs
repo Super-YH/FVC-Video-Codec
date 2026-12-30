@@ -1,0 +1,310 @@
+//! ブロック構文 (符号器・復号器共通): 分割、モード、動き、残差。
+use crate::entropy::{Bits, Cls};
+use crate::predict::{dir_class, MODE_INTER};
+use crate::residual::{self, ResCtx};
+
+/// 最上位ブロックの大きさ (log2)。
+pub const SB: usize = 8;
+/// 最小ブロック (log2)。
+pub const MINB: usize = 3;
+
+/// 8x8 ごとの復号済み情報。
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Unit {
+    pub coded: bool,
+    pub mode: u8,
+    pub nb: [u8; 3],
+    pub lw: u8,
+    pub lh: u8,
+    pub mv: (i16, i16),
+}
+
+#[derive(Clone)]
+pub struct Units {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<Unit>,
+}
+
+impl Units {
+    pub fn new(w: usize, h: usize) -> Self {
+        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)] }
+    }
+    /// 画素座標の情報。画面の外と未復号は None。
+    #[inline]
+    pub fn get(&self, x: i32, y: i32) -> Option<&Unit> {
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let (x, y) = (x as usize / 8, y as usize / 8);
+        if x >= self.w || y >= self.h {
+            return None;
+        }
+        let u = &self.v[y * self.w + x];
+        u.coded.then_some(u)
+    }
+    pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, u: Unit) {
+        for j in y / 8..((y + h) / 8).min(self.h) {
+            for i in x / 8..((x + w) / 8).min(self.w) {
+                self.v[j * self.w + i] = u;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Split {
+    None,
+    Quad,
+    /// 上下に 2 分割
+    Hor,
+    /// 左右に 2 分割
+    Ver,
+}
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub x: usize,
+    pub y: usize,
+    pub lw: usize,
+    pub lh: usize,
+    pub bt: usize,
+}
+
+impl Node {
+    pub fn w(&self) -> usize {
+        1 << self.lw
+    }
+    pub fn h(&self) -> usize {
+        1 << self.lh
+    }
+    pub fn allow(&self, s: Split) -> bool {
+        match s {
+            Split::None => true,
+            Split::Quad => self.bt == 0 && self.lw > MINB,
+            Split::Hor => self.bt < 3 && self.lh > MINB && self.lh <= 7 && self.lw < self.lh + 3,
+            Split::Ver => self.bt < 3 && self.lw > MINB && self.lw <= 7 && self.lh < self.lw + 3,
+        }
+    }
+    pub fn children(&self, s: Split) -> Vec<Node> {
+        let n = *self;
+        match s {
+            Split::None => vec![],
+            Split::Quad => {
+                let k = 1 << (n.lw - 1);
+                [(0, 0), (k, 0), (0, k), (k, k)].iter().map(|&(a, b)| Node { x: n.x + a, y: n.y + b, lw: n.lw - 1, lh: n.lh - 1, bt: 0 }).collect()
+            }
+            Split::Hor => (0..2).map(|i| Node { y: n.y + (i << (n.lh - 1)), lh: n.lh - 1, bt: n.bt + 1, ..n }).collect(),
+            Split::Ver => (0..2).map(|i| Node { x: n.x + (i << (n.lw - 1)), lw: n.lw - 1, bt: n.bt + 1, ..n }).collect(),
+        }
+    }
+}
+
+pub fn code_split<S: Bits>(s: &mut S, un: &Units, n: &Node, sp: Split) -> Split {
+    let (x, y) = (n.x as i32, n.y as i32);
+    let l = un.get(x - 1, y);
+    let a = un.get(x, y - 1);
+    let l2 = un.get(x - 1, y + n.h() as i32 - 1);
+    let a2 = un.get(x + n.w() as i32 - 1, y - 1);
+    let d = |u: Option<&Unit>, ver: bool| match u {
+        None => 3u32,
+        Some(u) => {
+            let (a, b) = if ver { (u.lw as i32, n.lw as i32) } else { (u.lh as i32, n.lh as i32) };
+            (b - a).clamp(0, 2) as u32
+        }
+    };
+    let nb = |u: Option<&Unit>| u.map_or(3, |u| (u.nb[0] as u32).div_ceil(3).min(2));
+    let sz = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3); // 0..36
+    let bt = n.bt as u32;
+    let (dl, da) = (d(l, false).max(d(l2, false)), d(a, true).max(d(a2, true)));
+    let mut go = |k: u32, v: bool| {
+        let c = [
+            k | dl << 2 | da << 4 | (bt.min(3)) << 6,
+            k | sz << 2 | bt.min(3) << 8,
+            k | nb(l) << 2 | nb(a) << 4 | (n.lw as u32 + n.lh as u32 - 6) << 6,
+            k | (d(l, false)) << 2 | d(l2, false) << 4 | d(a, true) << 6 | d(a2, true) << 8,
+        ];
+        s.bit(Cls::Split, &c, k | (n.lw as u32 - 3) << 2, v as u32) != 0
+    };
+    let (q, h, v) = (n.allow(Split::Quad), n.allow(Split::Hor), n.allow(Split::Ver));
+    if !(q || h || v) || !go(0, sp != Split::None) {
+        return Split::None;
+    }
+    if q && (!(h || v) || go(1, sp == Split::Quad)) {
+        return Split::Quad;
+    }
+    if h && (!v || go(2, sp == Split::Hor)) {
+        return Split::Hor;
+    }
+    Split::Ver
+}
+
+/// 葉の内容。
+#[derive(Clone, Debug, Default)]
+pub struct Leaf {
+    pub mode: u8,
+    pub mv: (i16, i16),
+    pub cmode: u8,
+    pub tx: u8,
+    pub nb: [u8; 3],
+    pub q: [Vec<i32>; 3],
+}
+
+fn tree<S: Bits>(s: &mut S, cls: Cls, bits: u32, v: u32, ctx: impl Fn(u32) -> [u32; 3], sel: impl Fn(u32) -> u32) -> u32 {
+    let mut n = 1u32;
+    for i in (0..bits).rev() {
+        n = n << 1 | s.bit(cls, &ctx(n), sel(bits - 1 - i), (v >> i) & 1);
+    }
+    n - (1 << bits)
+}
+
+/// 予測モード。
+pub fn code_mode<S: Bits>(s: &mut S, un: &Units, n: &Node, inter: bool, mode: u8, mv: &mut (i16, i16)) -> u8 {
+    let (x, y) = (n.x as i32, n.y as i32);
+    let l = un.get(x - 1, y + n.h() as i32 - 1).or(un.get(x - 1, y));
+    let a = un.get(x + n.w() as i32 - 1, y - 1).or(un.get(x, y - 1));
+    let ml = l.map_or(63, |u| u.mode as u32);
+    let ma = a.map_or(63, |u| u.mode as u32);
+    let kind = |m: u32| match m {
+        63 => 5u32,
+        m if m == MODE_INTER as u32 => 4,
+        0..=2 => m,
+        _ => 3,
+    };
+    let sz = (n.lw + n.lh - 6) as u32; // 0..10
+    let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
+    if inter {
+        let c = [kind(ml) | kind(ma) << 3, sq, sz | (l.is_some_and(|u| u.nb[0] > 0) as u32) << 4 | (a.is_some_and(|u| u.nb[0] > 0) as u32) << 5];
+        if s.bit(Cls::Inter, &c, 0, (mode == MODE_INTER) as u32) != 0 {
+            code_mv(s, l, a, mv);
+            return MODE_INTER;
+        }
+    }
+    let nk = kind(ml) | kind(ma) << 3;
+    let k = tree(s, Cls::Mode, 2, (mode as u32).min(3), |t| [t | nk << 2, t | sz << 2 | kind(ml) << 6, t | sq << 2], |i| i);
+    if k < 3 {
+        return k as u8;
+    }
+    // 方向: 周囲の方向を文脈にした 2 分木 (33 値)
+    let dir = |m: u32| if (3..36).contains(&m) { m - 3 } else { 33 };
+    let (dl, da) = (dir(ml), dir(ma));
+    let v = tree(s, Cls::Angle, 6, (mode as u32).max(3) - 3, |t| [t | dl << 6, t | da << 6, t | sq << 6], |i| i | ((dl < 33) as u32) << 3 | ((da < 33) as u32) << 4 | ((dl == da) as u32) << 5);
+    v.min(32) as u8 + 3
+}
+
+fn code_mv<S: Bits>(s: &mut S, l: Option<&Unit>, a: Option<&Unit>, mv: &mut (i16, i16)) {
+    let f = |u: Option<&Unit>| u.filter(|u| u.mode == MODE_INTER).map(|u| u.mv);
+    let (pl, pa) = (f(l), f(a));
+    let same = (pl == pa) as u32;
+    let av = pl.is_some() as u32 | (pa.is_some() as u32) << 1 | same << 2;
+    // 左か上の動きの継承
+    for (i, p) in [pl, pa].into_iter().enumerate() {
+        if let Some(p) = p {
+            if i == 1 && pl == pa {
+                break;
+            }
+            let c = 64 + i as u32 + av * 2;
+            if s.bit(Cls::Inter, &[c, c, c], 1 + i as u32, (*mv == p) as u32) != 0 {
+                *mv = p;
+                return;
+            }
+        }
+    }
+    let p = pl.or(pa).unwrap_or((0, 0));
+    let dec = s.is_dec();
+    let mut o = [0i32; 2];
+    let d = [mv.0 as i32 - p.0 as i32, mv.1 as i32 - p.1 as i32];
+    for k in 0..2 {
+        let v = if dec { 0 } else { d[k] };
+        let m = v.unsigned_abs();
+        let kk = k as u32 * 64 + if k == 1 { 128 * (o[0].unsigned_abs().min(3)) } else { 0 };
+        // 指数ゴロム
+        let mut len = 0u32;
+        while len < 14 && s.bit(Cls::Mvd, &[len | kk, len | av << 6], len, ((m + 1) >> (len + 1) != 0) as u32) != 0 {
+            len += 1;
+        }
+        let mut r = 1u32;
+        for i in (0..len).rev() {
+            let c = 16 + len + if i + 1 == len { 16 } else { 0 };
+            r = r << 1 | s.bit(Cls::Mvd, &[c | kk, 1024 + c], 16 + i.min(3), ((m + 1) >> i) & 1);
+        }
+        let m = (r - 1) as i32;
+        let neg = m != 0 && s.bit(Cls::Mvd, &[63 | kk, 2048 + k as u32], 20, (v < 0) as u32) != 0;
+        o[k] = if neg { -m } else { m };
+    }
+    let w = |a: i16, b: i32| (a as i32 + b).clamp(-16384, 16383) as i16;
+    *mv = (w(p.0, o[0]), w(p.1, o[1]));
+}
+
+pub fn res_ctx(un: &Units, n: &Node, pl: usize, mode: u8, tx: u8, other: u8) -> ResCtx {
+    let (x, y) = (n.x as i32, n.y as i32);
+    let g = |a: Option<&Unit>, b: Option<&Unit>| match (a, b) {
+        (Some(a), Some(b)) => (a.nb[pl] + b.nb[pl]).div_ceil(2),
+        (Some(a), None) | (None, Some(a)) => a.nb[pl],
+        _ => 15,
+    };
+    ResCtx {
+        chroma: pl > 0,
+        nl: g(un.get(x - 1, y), un.get(x - 1, y + n.h() as i32 - 1)),
+        na: g(un.get(x, y - 1), un.get(x + n.w() as i32 - 1, y - 1)),
+        cls: dir_class(mode),
+        other,
+        dir: tx,
+    }
+}
+
+pub fn code_tx<S: Bits>(s: &mut S, n: &Node, mode: u8, tx: u8) -> u8 {
+    let c = dir_class(mode) as u32;
+    let sz = ((n.lw + n.lh) / 2 - 3) as u32;
+    // 斜めの方向は、右上がりか右下がりかも文脈にする
+    let q = if (3..36).contains(&mode) { (mode as u32 - 3) / 4 } else { 9 + c };
+    if s.bit(Cls::Tx, &[c | sz << 3, 64 + q, 128 + q + 16 * sz], 0, (tx != 0) as u32) == 0 {
+        return 0;
+    }
+    let t = tree(s, Cls::Tx, 3, tx.max(1) as u32 - 1, |t| [256 + t + 8 * q, 384 + t, 256 + t + 8 * c], |i| 1 + i);
+    t.min(5) as u8 + 1
+}
+
+pub fn code_cmode<S: Bits>(s: &mut S, un: &Units, n: &Node, mode: u8, nb0: u8, v: u8) -> u8 {
+    let c = dir_class(mode) as u32;
+    let sz = ((n.lw + n.lh) / 2 - 3) as u32;
+    let av = un.get(n.x as i32 - 1, n.y as i32).is_some() as u32 + un.get(n.x as i32, n.y as i32 - 1).is_some() as u32;
+    let k = (mode.min(3) as u32) | ((nb0 > 0) as u32) << 2;
+    tree(s, Cls::CMode, 2, v as u32, |t| [t | c << 2 | av << 5, t | sz << 2, t | k << 2], |i| i) as u8
+}
+
+/// 使える変換の向きがあるか (小さすぎ・大きすぎるブロックでは使わない)。
+pub fn tx_allowed(n: &Node) -> bool {
+    n.lw <= 6 && n.lh <= 6
+}
+
+pub struct FrameCtx {
+    pub inter: bool,
+    pub dirtx: bool,
+}
+
+/// 葉の構文。復号時は `lf` を埋める。
+pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &mut Leaf) {
+    lf.mode = code_mode(s, un, n, fc.inter, lf.mode, &mut lf.mv);
+    let dec = s.is_dec();
+    let (w, h) = (n.w(), n.h());
+    let mut other = 0;
+    for pl in 0..3 {
+        let (w, h) = if pl == 0 { (w, h) } else { (w / 2, h / 2) };
+        if pl == 0 {
+            lf.tx = if fc.dirtx && tx_allowed(n) { code_tx(s, n, lf.mode, lf.tx) } else { 0 };
+        } else if pl == 1 {
+            lf.cmode = code_cmode(s, un, n, lf.mode, lf.nb[0], lf.cmode);
+        }
+        if dec {
+            lf.q[pl] = vec![0; w.min(32) * h.min(32)];
+        }
+        let rc = res_ctx(un, n, pl, lf.mode, if pl == 0 { lf.tx } else { 0 }, other);
+        lf.nb[pl] = residual::code(s, w, h, &rc, &mut lf.q[pl]) as u8;
+        other = if pl == 1 { lf.nb[1] + 1 } else { 0 };
+    }
+}
+
+pub fn unit_of(n: &Node, lf: &Leaf) -> Unit {
+    Unit { coded: true, mode: lf.mode, nb: lf.nb, lw: n.lw as u8, lh: n.lh as u8, mv: lf.mv }
+}

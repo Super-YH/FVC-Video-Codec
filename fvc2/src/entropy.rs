@@ -1,0 +1,423 @@
+//! エントロピー系: コンテキスト混合 (CM) が各ビットの確率を予測し、最終段は 2 値 rANS だけで符号化する。
+use std::sync::OnceLock;
+
+/// 構文要素の種類。`CLASSES` と同じ順。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum Cls {
+    Split = 0,
+    Mode,
+    Angle,
+    CMode,
+    Tx,
+    Bands,
+    K,
+    Zero,
+    Mag,
+    Sign,
+    Inter,
+    Mvd,
+    Filt,
+}
+
+/// 種類ごとの (文脈表の大きさの一覧, 混合器の選択数)。
+pub const CLASSES: &[(&[usize], usize)] = &[
+    (&[1024, 1024, 1024, 1024], 64),          // Split
+    (&[1024, 1024, 1024], 16),                // Mode
+    (&[4096, 4096, 4096], 64),                // Angle
+    (&[256, 256, 256], 8),                    // CMode
+    (&[512, 512, 512], 8),                    // Tx
+    (&[4096, 4096, 4096, 4096], 64),          // Bands
+    (&[8192, 8192, 8192, 8192, 8192], 128),   // K
+    (&[16384, 16384, 16384, 16384, 16384, 16384], 256), // Zero
+    (&[4096, 4096, 4096, 4096], 64),          // Mag
+    (&[1024, 1024], 4),                       // Sign
+    (&[1024, 1024, 1024], 16),                // Inter
+    (&[4096, 4096], 32),                      // Mvd
+    (&[256, 256], 4),                         // Filt
+];
+const MAX_IN: usize = 7;
+
+struct Tab {
+    stretch: Vec<i16>, // 4096 段の確率 -> logit (Q8)
+    squash: Vec<u16>,  // logit + 2048 (Q8) -> 16 ビット確率
+    bits: Vec<f32>,    // 4096 段の -log2 p
+    rate: [i32; 256],
+    conf: [i32; 256],
+}
+
+/// 整数だけで作る表 (環境差で復号がずれないように、浮動小数点の指数関数を使わない)。
+fn tab() -> &'static Tab {
+    static T: OnceLock<Tab> = OnceLock::new();
+    T.get_or_init(|| {
+        // exp(-1/256) を Q62 相当の整数で持ち、累乗で exp(-k/256) を作る
+        const ONE: u128 = 1 << 60;
+        let e1: u128 = {
+            // テイラー展開: Σ (-1/256)^n / n!
+            let mut s: i128 = ONE as i128;
+            let mut t: i128 = ONE as i128;
+            for n in 1..12i128 {
+                t = -t / (256 * n);
+                s += t;
+            }
+            s as u128
+        };
+        let mut squash = vec![0u16; 4096];
+        let mut e: u128 = ONE;
+        for k in 0..=2048usize {
+            // p = 1 / (1 + e^-x)
+            let p = (ONE << 16) / (ONE + e);
+            let p = (p as u32).clamp(32, 65504);
+            if 2048 + k < 4096 {
+                squash[2048 + k] = p as u16;
+            }
+            squash[2048 - k] = (65536 - p) as u16;
+            e = (e * e1) >> 60;
+        }
+        let mut stretch = vec![0i16; 4096];
+        let mut j = 0usize;
+        for (i, s) in stretch.iter_mut().enumerate() {
+            let target = (i as u32) * 16 + 8;
+            while j < 4095 && (squash[j] as u32) < target {
+                j += 1;
+            }
+            *s = (j as i32 - 2048) as i16;
+        }
+        let bits = (0..4096).map(|i| -(((i as f32) + 0.5) / 4096.0).log2()).collect();
+        let mut rate = [0i32; 256];
+        let mut conf = [0i32; 256];
+        for i in 0..256 {
+            rate[i] = (65536 * 2 / (2 * i as i32 + 3)).max(160);
+            conf[i] = 256 * i as i32 / (i as i32 + 2);
+        }
+        Tab { stretch, squash, bits, rate, conf }
+    })
+}
+
+/// 適応する確率モデル一式。符号器と復号器で同じ順に更新する。
+#[derive(Clone)]
+pub struct Model {
+    p: Vec<u16>,
+    n: Vec<u8>,
+    w: Vec<i32>,
+    base: Vec<([usize; MAX_IN], usize)>,
+    pub limit: u8,
+    pub lr: i32,
+}
+
+impl Model {
+    /// 事前学習なしの初期状態。
+    pub fn blank() -> Self {
+        let (mut np, mut nw) = (0usize, 0usize);
+        let mut base = vec![];
+        let mut w = vec![];
+        for (ctx, sel) in CLASSES {
+            let mut b = [0usize; MAX_IN];
+            for (i, s) in ctx.iter().enumerate() {
+                b[i] = np;
+                np += s;
+            }
+            base.push((b, nw));
+            nw += sel * MAX_IN;
+            for _ in 0..*sel {
+                for i in 0..MAX_IN {
+                    w.push(if i < ctx.len() { (65536.0 * 1.2 / ctx.len() as f32) as i32 } else { 0 });
+                }
+            }
+        }
+        Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 6 }
+    }
+
+    /// 組み込みの事前学習済み状態 (なければ初期状態)。
+    pub fn pretrained() -> Self {
+        static M: OnceLock<Model> = OnceLock::new();
+        M.get_or_init(|| {
+            let mut m = Model::blank();
+            if let Some(path) = std::env::var_os("FVC2_PRIOR") {
+                if let Ok(b) = std::fs::read(path) {
+                    m.load(&b);
+                }
+            } else {
+                m.load(include_bytes!("prior.bin"));
+            }
+            m.set_runtime();
+            m
+        })
+        .clone()
+    }
+
+    /// 事前学習の観測数を頭打ちにして、実行時にも画像へ適応できるようにする。
+    pub fn set_runtime(&mut self) {
+        self.limit = 60;
+        self.lr = 2;
+        for n in &mut self.n {
+            *n = (*n).min(40);
+        }
+    }
+
+    pub fn save(&self) -> Vec<u8> {
+        let mut o = vec![];
+        // 観測のない項目は連長でまとめる
+        let mut i = 0;
+        while i < self.p.len() {
+            let mut z = 0;
+            while i + z < self.p.len() && self.n[i + z] == 0 && z < 65535 {
+                z += 1;
+            }
+            let mut r = 0;
+            while i + z + r < self.p.len() && self.n[i + z + r] != 0 && r < 65535 {
+                r += 1;
+            }
+            o.extend((z as u16).to_le_bytes());
+            o.extend((r as u16).to_le_bytes());
+            for j in i + z..i + z + r {
+                o.extend(self.p[j].to_le_bytes());
+                o.push(self.n[j]);
+            }
+            i += z + r;
+        }
+        for w in &self.w {
+            o.extend((((*w).clamp(-8 * 65536, 8 * 65536 - 16) >> 4) as i32).to_le_bytes()[..3].iter());
+        }
+        o
+    }
+
+    pub fn load(&mut self, b: &[u8]) -> bool {
+        let mut m = self.clone();
+        if m.try_load(b).is_some() {
+            *self = m;
+            return true;
+        }
+        false
+    }
+
+    fn try_load(&mut self, b: &[u8]) -> Option<()> {
+        let (mut i, mut k) = (0usize, 0usize);
+        while i < self.p.len() {
+            let z = u16::from_le_bytes([*b.get(k)?, *b.get(k + 1)?]) as usize;
+            let r = u16::from_le_bytes([*b.get(k + 2)?, *b.get(k + 3)?]) as usize;
+            k += 4;
+            if z + r == 0 || i + z + r > self.p.len() {
+                return None;
+            }
+            i += z;
+            for _ in 0..r {
+                self.p[i] = u16::from_le_bytes([*b.get(k)?, *b.get(k + 1)?]);
+                self.n[i] = *b.get(k + 2)?;
+                k += 3;
+                i += 1;
+            }
+        }
+        for w in &mut self.w {
+            let v = i32::from_le_bytes([0, *b.get(k)?, *b.get(k + 1)?, *b.get(k + 2)?]) >> 8;
+            *w = v << 4;
+            k += 3;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn eval(&self, cls: Cls, ctx: &[u32], sel: u32, st: &mut [i32; MAX_IN]) -> (usize, u32) {
+        let t = tab();
+        let (b, wb) = &self.base[cls as usize];
+        let wi = wb + sel as usize * MAX_IN;
+        let mut s = 0i64;
+        for (i, &c) in ctx.iter().enumerate() {
+            debug_assert!((c as usize) < CLASSES[cls as usize].0[i], "{cls:?} ctx {i} = {c}");
+            let j = b[i] + c as usize;
+            let v = t.stretch[(self.p[j] >> 4) as usize] as i32 * t.conf[self.n[j] as usize];
+            st[i] = v;
+            s += v as i64 * self.w[wi + i] as i64;
+        }
+        let x = ((s >> 24) as i32).clamp(-2047, 2047);
+        (wi, t.squash[(x + 2048) as usize] as u32)
+    }
+
+    /// ビット 1 の確率 (16 ビット)。
+    #[inline]
+    pub fn prob(&self, cls: Cls, ctx: &[u32], sel: u32) -> u32 {
+        let mut st = [0; MAX_IN];
+        self.eval(cls, ctx, sel, &mut st).1
+    }
+
+    #[inline]
+    fn update(&mut self, cls: Cls, ctx: &[u32], wi: usize, st: &[i32; MAX_IN], p: u32, v: u32) {
+        let t = tab();
+        let err = (v << 16) as i32 - p as i32;
+        let b = self.base[cls as usize].0;
+        for (i, &c) in ctx.iter().enumerate() {
+            let j = b[i] + c as usize;
+            self.w[wi + i] += ((st[i] as i64 * err as i64 * self.lr as i64) >> 22) as i32;
+            let q = self.p[j] as i32;
+            let n = self.n[j];
+            let tgt = if v != 0 { 65535 } else { 0 };
+            self.p[j] = (q + (((tgt - q) as i64 * t.rate[n as usize] as i64) >> 16) as i32).clamp(16, 65519) as u16;
+            if n < self.limit {
+                self.n[j] = n + 1;
+            }
+        }
+    }
+}
+
+/// 構文の入出力。符号化・復号・符号量推定を同じ構文関数で行う。
+pub trait Bits {
+    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32;
+    /// 復号中か (値の引数は無視される)。
+    fn is_dec(&self) -> bool {
+        false
+    }
+}
+
+pub struct Enc {
+    pub m: Model,
+    syms: Vec<(u16, u8)>,
+    pub stat: [f64; CLASSES.len()],
+    pub trace: Option<Trace>,
+}
+
+impl Enc {
+    pub fn new(m: Model) -> Self {
+        Enc { m, syms: vec![], stat: [0.0; CLASSES.len()], trace: None }
+    }
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_model().0
+    }
+    pub fn finish_with_model(self) -> (Vec<u8>, Model) {
+        // rANS は後入れ先出しなので逆順に符号化する。状態は [2^23, 2^31)
+        let mut x: u32 = 1 << 23;
+        let mut out = vec![];
+        for &(p, v) in self.syms.iter().rev() {
+            let p1 = p as u32;
+            let (f, c) = if v != 0 { (p1, 0) } else { (65536 - p1, p1) };
+            let lim = ((1u64 << 15) * f as u64) as u64; // ((2^23 >> 16) << 8) * f
+            while x as u64 >= lim {
+                out.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / f) << 16) + (x % f) + c;
+        }
+        // 状態は先頭の 0 を省いて 3〜4 バイト
+        out.extend([x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8]);
+        out.reverse();
+        // 末尾の 0 は復号器が補うので省略できる
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        (out, self.m)
+    }
+}
+
+impl Bits for Enc {
+    #[inline]
+    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32 {
+        let mut st = [0; MAX_IN];
+        let (wi, p) = self.m.eval(cls, ctx, sel, &mut st);
+        self.syms.push((p as u16, v as u8));
+        if let Some(t) = &mut self.trace {
+            t.push(cls, ctx, sel, v);
+        }
+        self.stat[cls as usize] += cost_of(p, v) as f64;
+        self.m.update(cls, ctx, wi, &st, p, v);
+        v
+    }
+}
+
+pub struct Dec<'a> {
+    pub m: Model,
+    d: &'a [u8],
+    pos: usize,
+    x: u32,
+}
+
+impl<'a> Dec<'a> {
+    pub fn new(m: Model, d: &'a [u8]) -> Self {
+        let mut s = Dec { m, d, pos: 0, x: 0 };
+        for _ in 0..4 {
+            s.x = (s.x << 8) | s.byte();
+        }
+        s
+    }
+    #[inline]
+    fn byte(&mut self) -> u32 {
+        let b = self.d.get(self.pos).copied().unwrap_or(0);
+        self.pos += 1;
+        b as u32
+    }
+    /// データの終わりを大きく越えて読んだか (壊れた入力の検出)。
+    pub fn overrun(&self) -> bool {
+        self.pos > self.d.len() + 64
+    }
+}
+
+impl Bits for Dec<'_> {
+    #[inline]
+    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, _v: u32) -> u32 {
+        let mut st = [0; MAX_IN];
+        let (wi, p) = self.m.eval(cls, ctx, sel, &mut st);
+        let s = self.x & 0xffff;
+        let v = (s < p) as u32;
+        let (f, c) = if v != 0 { (p, 0) } else { (65536 - p, p) };
+        self.x = f.wrapping_mul(self.x >> 16).wrapping_add(s).wrapping_sub(c);
+        while self.x < 1 << 23 && self.pos <= self.d.len() + 64 {
+            self.x = (self.x << 8) | self.byte();
+        }
+        self.m.update(cls, ctx, wi, &st, p, v);
+        v
+    }
+    fn is_dec(&self) -> bool {
+        true
+    }
+}
+
+#[inline]
+fn cost_of(p: u32, v: u32) -> f32 {
+    let q = if v != 0 { p } else { 65536 - p };
+    tab().bits[(q >> 4).min(4095) as usize]
+}
+
+/// 符号量の推定 (モデルは更新しない)。
+pub struct Cost<'a> {
+    pub m: &'a Model,
+    pub c: f32,
+}
+
+impl Bits for Cost<'_> {
+    #[inline]
+    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32 {
+        self.c += cost_of(self.m.prob(cls, ctx, sel), v);
+        v
+    }
+}
+
+/// 学習用: 符号化したビット列の (種類, 文脈, 選択, 値) の記録。
+#[derive(Clone, Default)]
+pub struct Trace {
+    v: Vec<u32>,
+}
+
+impl Trace {
+    fn push(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) {
+        self.v.push((cls as u32) | v << 8 | sel << 16);
+        self.v.extend(ctx);
+    }
+}
+
+impl Model {
+    pub fn replay(&mut self, t: &Trace) {
+        let mut i = 0;
+        while i < t.v.len() {
+            let h = t.v[i];
+            let cls = ALL[(h & 255) as usize];
+            let n = CLASSES[cls as usize].0.len();
+            let ctx = &t.v[i + 1..i + 1 + n];
+            let mut st = [0; MAX_IN];
+            let (wi, p) = self.eval(cls, ctx, h >> 16, &mut st);
+            self.update(cls, ctx, wi, &st, p, (h >> 8) & 1);
+            i += 1 + n;
+        }
+    }
+}
+
+const ALL: [Cls; CLASSES.len()] = [
+    Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt,
+];
