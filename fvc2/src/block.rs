@@ -223,44 +223,15 @@ impl Search<'_, '_> {
     }
 
     fn residual(&self, pl: usize, n: &Node, pred: &[i32], out: &mut Vec<i32>) -> f32 {
-        let (x, y, w, h) = self.rect(n, pl);
+        let s = (pl > 0) as usize;
+        let (x, y, w) = (n.x >> s, n.y >> s, n.w() >> s);
         let o = &self.org.p[pl];
-        out.clear();
-        let mut e = 0f32;
-        for j in 0..h {
-            for (a, b) in o.v[(y + j) * o.w + x..(y + j) * o.w + x + w].iter().zip(&pred[j * w..]) {
-                let d = *a as i32 - b;
-                e += (d * d) as f32;
-                out.push(d);
-            }
-        }
-        e
+        predict::diff(&o.v[y * o.w + x..], o.w, pred, w, out) as f32
     }
 
     /// 8x8 アダマール変換の絶対値和 (モードの粗い順位付け)。
-    fn satd(res: &[i32], w: usize, h: usize) -> f32 {
-        let mut s = 0i64;
-        let mut b = [0i32; 64];
-        for y in (0..h).step_by(8) {
-            for x in (0..w).step_by(8) {
-                for j in 0..8 {
-                    b[j * 8..j * 8 + 8].copy_from_slice(&res[(y + j) * w + x..(y + j) * w + x + 8]);
-                }
-                for st in [1, 2, 4, 8, 16, 32] {
-                    let mut i = 0;
-                    while i < 64 {
-                        for k in i..i + st {
-                            let (p, q) = (b[k], b[k + st]);
-                            b[k] = p + q;
-                            b[k + st] = p - q;
-                        }
-                        i += 2 * st;
-                    }
-                }
-                s += b.iter().map(|v| v.unsigned_abs() as i64).sum::<i64>();
-            }
-        }
-        s as f32 / 8.0
+    fn satd(res: &[i32], w: usize, _h: usize) -> f32 {
+        predict::satd(res, w) as f32
     }
 
     fn pred_bits(&self, n: &Node, src: [Src; 2], blend: u8) -> f32 {
@@ -350,6 +321,9 @@ impl Search<'_, '_> {
     }
 
     fn leaf(&mut self, n: &Node) -> (f32, Leaf) {
+        if self.ef.bt == 0 {
+            return self.leaf_eval(n); // 同じブロックに 2 度来ることがない
+        }
         let k = self.key(n);
         if let Some((j, l, s)) = self.memo.get(&k) {
             let (j, l, s) = (*j, l.clone(), s.clone());
@@ -456,7 +430,7 @@ impl Search<'_, '_> {
             }
             for tx in txs {
                 transform::forward(tx, w, h, &res, &mut c);
-                let ec: f32 = c.iter().map(|x| x * x).sum();
+                let ec = residual::energy(&c);
                 let rc = res_ctx(&self.pic.un, n, 0, mode, tx as u8, 0);
                 let q = self.quant(w, h, &rc, &c, st, lam);
                 let mut s = Cost { m: self.m, c: mb + q.bits };
@@ -485,7 +459,7 @@ impl Search<'_, '_> {
                 self.pic.chroma_pred(n, &lf, cm, pl, &mut p);
                 let e = self.residual(pl, n, &p, &mut res);
                 transform::forward(0, w / 2, h / 2, &res, &mut c);
-                let ec: f32 = c.iter().map(|x| x * x).sum();
+                let ec = residual::energy(&c);
                 let rc = res_ctx(&self.pic.un, n, pl, lf.src[0].mode, 0, other);
                 let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / self.wc);
                 jc += self.wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
@@ -559,7 +533,7 @@ impl Search<'_, '_> {
         let mut c = vec![];
         let e = self.residual(0, n, &pred, &mut res);
         transform::forward(0, w, h, &res, &mut c);
-        let ec: f32 = c.iter().map(|x| x * x).sum();
+        let ec = residual::energy(&c);
         let rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
         let q = residual::quantize_fast(self.m, w, h, &rc, &c, self.pic.step(0), lam, ROUND);
         let mut dist = (e - ec).max(0.0) + q.dist;
@@ -585,7 +559,7 @@ impl Search<'_, '_> {
         for pl in 1..3 {
             let e = self.residual(pl, n, &bc.2[pl - 1], &mut res);
             transform::forward(0, w / 2, h / 2, &res, &mut c);
-            let ec: f32 = c.iter().map(|x| x * x).sum();
+            let ec = residual::energy(&c);
             let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
             let q = residual::quantize_fast(self.m, w / 2, h / 2, &rc, &c, self.pic.step(pl), lam, ROUND);
             dist += (e - ec).max(0.0) + q.dist;
@@ -641,6 +615,8 @@ impl Search<'_, '_> {
                 add(self, if u.blend > 0 { u.src } else { [u.src[0], none] }, u.blend, &mut res, &mut cand);
             }
         }
+        let st = self.pic.step(0);
+        let mut c = vec![];
         for s in self.hint.iter().filter(|s| s.mode == MODE_INTER) {
             start[s.rf as usize].push((s.mv.0 as i32, s.mv.1 as i32));
         }
@@ -690,14 +666,12 @@ impl Search<'_, '_> {
         }
         cand.sort_by(|a, b| a.j.total_cmp(&b.j));
         cand.truncate(self.ef.modes);
-        let st = self.pic.step(0);
         let mut best: Option<(f32, Leaf, usize)> = None;
-        let mut c = vec![];
         for (ci, cd) in cand.iter().enumerate() {
             let mode = cd.src[0].mode;
             let e = self.residual(0, n, &cd.p, &mut res);
             transform::forward(0, w, h, &res, &mut c);
-            let ec: f32 = c.iter().map(|x| x * x).sum();
+            let ec = residual::energy(&c);
             let rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
             let q = self.quant(w, h, &rc, &c, st, lam);
             let j = (e - ec).max(0.0) + q.dist + lam * (cd.bits + q.bits);
@@ -726,7 +700,7 @@ impl Search<'_, '_> {
         for pl in 1..3 {
             let e = self.residual(pl, n, &bc.2[pl - 1], &mut res);
             transform::forward(0, w / 2, h / 2, &res, &mut c);
-            let ec: f32 = c.iter().map(|x| x * x).sum();
+            let ec = residual::energy(&c);
             let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
             let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam);
             j += (e - ec).max(0.0) + q.dist + lam * q.bits;

@@ -27,9 +27,9 @@ VVenC slower は 2,001 バイトで Y 30.23 / RGB 28.61 dB、libaom は 1,979 �
 
 | 動画 | FVC2 medium | FVC2 slow (既定) | x264 veryslow |
 |---|---|---|---|
-| foreman CIF | +20.8% | -8.7% | -9.0% |
-| akiyo CIF | -1.6% | -16.2% | -5.3% |
-| FourPeople 720p | -8.6% | -19.9% | -4.6% |
-| parkrun 720p | +5.8% | -5.6% | -3.3% |
+| foreman CIF | +20.8% | -7.1% | -9.0% |
+| akiyo CIF | -1.6% | -14.3% | -5.3% |
+| FourPeople 720p | -8.6% | -19.5% | -4.6% |
+| parkrun 720p | +5.8% | -5.6% (高速化前) | -3.3% |
 
-`slow` の速度は CIF で 10〜20 fps、720p で 0.7〜4 fps。`slow` 以上は 64x64 ごとの波状並列の RD 決定、`medium` 以下は実時間向けの簡易経路。
+`slow` の速度は CIF で 27〜65 fps、720p の FourPeople で 13 fps。`slow` 以上は 64x64 ごとの波状並列の RD 決定、`medium` 以下は実時間向けの簡易経路。

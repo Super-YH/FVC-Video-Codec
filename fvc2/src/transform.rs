@@ -69,32 +69,52 @@ pub fn forward(dir: usize, w: usize, h: usize, res: &[i32], out: &mut Vec<f32>) 
 }
 
 crate::predict::simd! {
+/// 偶数次と奇数次の対称性で、行列積の長さを半分にする。
 pub fn forward2(w: usize, h: usize, src: &[f32], mw: &[f32], mh: &[f32], out: &mut Vec<f32>) {
     let (kw, kh) = (w.min(KEEP), h.min(KEEP));
+    let (hw, hh) = (w / 2, h / 2);
+    // 縦: 上下を折り返した和と差
+    let mut f = [0f32; 256];
+    let mut big;
+    let f: &mut [f32] = if w * h <= 256 { &mut f[..w * h] } else { big = vec![0f32; w * h]; &mut big };
+    let (s, d) = f.split_at_mut(w * hh);
+    for y in 0..hh {
+        let (a, b) = (&src[y * w..(y + 1) * w], &src[(h - 1 - y) * w..(h - y) * w]);
+        for (((s, d), a), b) in s[y * w..(y + 1) * w].iter_mut().zip(&mut d[y * w..(y + 1) * w]).zip(a).zip(b) {
+            *s = a + b;
+            *d = a - b;
+        }
+    }
     out.clear();
+    out.resize(kw * kh, 0.0);
     let mut r = [0f32; 256];
     let r = &mut r[..w];
-    for v in 0..kh {
+    let mut e = [[0f32; 128]; 2];
+    for (v, o) in out.chunks_exact_mut(kw).enumerate() {
         r.fill(0.0);
-        for y in 0..h {
-            let c = mh[v * h + y];
-            for (a, b) in r.iter_mut().zip(&src[y * w..(y + 1) * w]) {
+        let f = if v % 2 == 0 { &*s } else { &*d };
+        for (row, c) in f.chunks_exact(w).zip(&mh[v * h..]) {
+            for (a, b) in r.iter_mut().zip(row) {
                 *a += c * b;
             }
         }
-        for u in 0..kw {
-            let m = &mw[u * w..(u + 1) * w];
-            if w == 4 {
-                out.push(r[0] * m[0] + r[1] * m[1] + r[2] * m[2] + r[3] * m[3]);
-                continue;
-            }
+        
+        for x in 0..hw {
+            e[0][x] = r[x] + r[w - 1 - x];
+            e[1][x] = r[x] - r[w - 1 - x];
+        }
+        for (u, o) in o.iter_mut().enumerate() {
+            let (a, m) = (&e[u % 2][..hw], &mw[u * w..u * w + hw]);
             let mut acc = [0f32; 8];
-            for (a, b) in r.chunks_exact(8).zip(m.chunks_exact(8)) {
+            let (ca, cm) = (a.chunks_exact(8), m.chunks_exact(8));
+            let mut t: f32 = ca.remainder().iter().zip(cm.remainder()).map(|(a, b)| a * b).sum();
+            for (a, b) in ca.zip(cm) {
                 for i in 0..8 {
                     acc[i] += a[i] * b[i];
                 }
             }
-            out.push(acc.iter().sum());
+            t += acc.iter().sum::<f32>();
+            *o = t;
         }
     }
 }

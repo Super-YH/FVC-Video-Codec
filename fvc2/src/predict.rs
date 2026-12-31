@@ -134,44 +134,63 @@ pub fn intra(mode: usize, b: &Border, w: usize, h: usize, out: &mut Vec<i32>) {
 
 /// 方向 k (0..=32): 参照元へ向かう向きが、左下 45 度 (0) → 左 (8) → 左上 (16) → 上 (24) → 右上 (32)。
 fn angular(k: usize, b: &Border, w: usize, h: usize, out: &mut [i32]) {
-    let c = b.corner as i32;
     let r = if w * h >= 256 && k % 8 != 0 { &b.s } else { &b.v };
-    let get = |pos: i32| -> i32 {
-        // pos: Q10 の並びの位置
-        let i = (pos >> 10) as usize;
-        let f = pos & 1023;
-        let n = r.len() - 1;
-        (r[i.min(n)] * (1024 - f) + r[(i + 1).min(n)] * f + 512) >> 10
-    };
     let hor = k <= 16;
     let d = if hor { 8 - k as i32 } else { k as i32 - 24 };
-    let (tan, cot) = (TAN[d.unsigned_abs() as usize], COT[d.unsigned_abs() as usize]);
-    // 主となる辺からの距離 p (1..)、辺に沿った位置 q。横方向と縦方向は対称なので 1 つの式で扱う
-    let (np, nq) = if hor { (w, h) } else { (h, w) };
-    let sgn = if hor { -1 } else { 1 };
-    for p in 0..np {
-        let off = tan * (p as i32 + 1);
-        for q in 0..nq {
-            let v = if d == 0 {
-                r[(c + sgn * (1 + q as i32)) as usize]
-            } else if d > 0 {
-                get((c << 10) + sgn * (((1 + q as i32) << 10) + off))
-            } else {
-                let pos = ((1 + q as i32) << 10) - off;
-                if pos >= 0 {
-                    get((c << 10) + sgn * pos)
-                } else {
-                    let o = ((1 + p as i32) << 10) - (q as i32 + 1) * cot;
-                    get((c << 10) - sgn * o.max(0))
+    // 主となる辺からの距離 p (1..)、辺に沿った位置 q。横方向は並びを反転して縦方向と同じ式で扱う
+    let n = r.len();
+    let mut small = [0i32; 136];
+    let mut big;
+    let line = if n < 136 { &mut small[..n + 1] } else { big = vec![0; n + 1]; &mut big[..] };
+    if hor {
+        for (a, b) in line.iter_mut().zip(r.iter().rev()) {
+            *a = *b;
+        }
+    } else {
+        line[..n].copy_from_slice(r);
+    }
+    line[n] = line[n - 1];
+    let c = if hor { n - 1 - b.corner } else { b.corner };
+    if hor {
+        thread_local!(static T: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(vec![]) });
+        T.with_borrow_mut(|t| {
+            if t.len() < w * h {
+                t.resize(w * h, 0);
+            }
+            angular_lines(line, c, d, w, h, &mut t[..w * h]);
+            for (y, o) in out.chunks_exact_mut(w).enumerate() {
+                for (o, t) in o.iter_mut().zip(t[y..].iter().step_by(h)) {
+                    *o = *t;
                 }
-            };
-            if hor {
-                out[q * w + p] = v;
-            } else {
-                out[p * w + q] = v;
+            }
+        });
+    } else {
+        angular_lines(line, c, d, h, w, out);
+    }
+}
+
+simd! {
+/// 1 行の中では参照位置の小数部が一定なので、2 点の補間を連続した並びにまとめて掛けられる。
+pub fn angular_lines(r: &[i32], c: usize, d: i32, np: usize, nq: usize, out: &mut [i32]) {
+    let (tan, cot) = (TAN[d.unsigned_abs() as usize], COT[d.unsigned_abs() as usize]);
+    for (p, o) in out.chunks_exact_mut(nq).enumerate().take(np) {
+        let off = if d >= 0 { tan } else { -tan } * (p as i32 + 1);
+        // 反対側の辺を参照する個数
+        let m = if d < 0 { (((-off + 1023) >> 10) - 1).clamp(0, nq as i32) as usize } else { 0 };
+        for (q, o) in o[..m].iter_mut().enumerate() {
+            let pos = ((c as i32) << 10) - (((1 + p as i32) << 10) - (q as i32 + 1) * cot).max(0);
+            let (i, f) = ((pos >> 10) as usize, pos & 1023);
+            *o = (r[i] * (1024 - f) + r[i + 1] * f + 512) >> 10;
+        }
+        let (i, f) = ((c as i32 + 1 + m as i32 + (off >> 10)) as usize, off & 1023);
+        let l = nq - m;
+        if l > 0 {
+            for ((o, a), b) in o[m..].iter_mut().zip(&r[i..i + l]).zip(&r[i + 1..i + 1 + l]) {
+                *o = (a * (1024 - f) + b * f + 512) >> 10;
             }
         }
     }
+}
 }
 
 /// モードの向きの分類 (残差の文脈)。
@@ -354,6 +373,23 @@ pub fn sad_pred(o: &[i16], os: usize, p: &[i32], w: usize) -> u32 {
 }
 
 simd! {
+/// 差 = 原画 - 予測。戻り値は 2 乗和。
+pub fn diff(o: &[i16], os: usize, p: &[i32], w: usize, out: &mut Vec<i32>) -> u64 {
+    out.clear();
+    let mut e = 0u64;
+    for (j, r) in p.chunks_exact(w).enumerate() {
+        let mut s = 0u32;
+        out.extend(o[j * os..j * os + w].iter().zip(r).map(|(a, b)| *a as i32 - b));
+        for d in &out[j * w..] {
+            s += (d * d) as u32;
+        }
+        e += s as u64;
+    }
+    e
+}
+}
+
+simd! {
 /// 原画と予測の差の、8x8 アダマール変換の絶対値和 (直交変換の尺度)。
 pub fn satd_pred(o: &[i16], os: usize, p: &[i32], w: usize) -> u32 {
     let h = p.len() / w;
@@ -366,6 +402,43 @@ pub fn satd_pred(o: &[i16], os: usize, p: &[i32], w: usize) -> u32 {
                 for i in 0..8 {
                     b[j][i] = a[i] as i32 - q[i];
                 }
+            }
+            for _ in 0..2 {
+                for st in [1usize, 2, 4] {
+                    for k in 0..8 {
+                        if k & st == 0 {
+                            for i in 0..8 {
+                                let (a, c) = (b[k][i], b[k + st][i]);
+                                b[k][i] = a + c;
+                                b[k + st][i] = a - c;
+                            }
+                        }
+                    }
+                }
+                let t = b;
+                for j in 0..8 {
+                    for i in 0..8 {
+                        b[j][i] = t[i][j];
+                    }
+                }
+            }
+            s += b.iter().flatten().map(|v| v.unsigned_abs()).sum::<u32>() >> 3;
+        }
+    }
+    s
+}
+}
+
+simd! {
+/// 差分の、8x8 アダマール変換の絶対値和 (直交変換の尺度)。
+pub fn satd(p: &[i32], w: usize) -> u32 {
+    let h = p.len() / w;
+    let mut s = 0u32;
+    for y in (0..h).step_by(8) {
+        for x in (0..w).step_by(8) {
+            let mut b = [[0i32; 8]; 8];
+            for j in 0..8 {
+                b[j].copy_from_slice(&p[(y + j) * w + x..][..8]);
             }
             for _ in 0..2 {
                 for st in [1usize, 2, 4] {
