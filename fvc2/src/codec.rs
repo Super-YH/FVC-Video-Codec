@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-pub const MAGIC: &[u8; 3] = b"FV3";
+pub const MAGIC: &[u8; 3] = b"FV4";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameType {
@@ -1364,7 +1364,7 @@ pub struct Decoder<'a> {
 impl<'a> Decoder<'a> {
     pub fn new(d: &'a [u8]) -> Result<Self, String> {
         if !d.starts_with(MAGIC) {
-            return Err(if d.starts_with(b"FV2") { "made by an older FVC2 version, please use that version to decode it" } else { "not an FVC2 file" }.into());
+            return Err(if d.starts_with(b"FV2") || d.starts_with(b"FV3") { "made by an older FVC2 version, please use that version to decode it" } else { "not an FVC2 file" }.into());
         }
         let mut p = MAGIC.len();
         let (w, h) = (get_uv(d, &mut p)?, get_uv(d, &mut p)?);
