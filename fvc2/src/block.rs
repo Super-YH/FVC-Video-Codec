@@ -38,11 +38,6 @@ impl<'a> Pic<'a> {
         step((if pl == 0 { self.qp } else { self.cqp - self.cflat }) + self.dq * DQ_STEP)
     }
 
-    /// 平らなブロックでの色差の歪みの重み (刻みの二乗に反比例)。
-    fn color_weight(&self) -> f32 {
-        (self.cflat as f32 / 4.0).exp2()
-    }
-
     fn border(&self, pl: usize, n: &Node) -> predict::Border {
         let s = (pl > 0) as usize;
         let ok = |x: i32, y: i32| self.un.get(x << s, y << s).is_some();
@@ -217,7 +212,7 @@ impl<'a> Pic<'a> {
 }
 
 /// 復元した輝度の平らさ (0..=64)。1 画素あたりの傾きが小さいほど 64 に近い、非線形の関数。
-pub fn flatness(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32) -> i32 {
+pub fn flatness(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32, wide: i32) -> i32 {
     let mut s = 0i32;
     for j in 0..h {
         let r = &p.v[(y + j) * p.w + x..][..w];
@@ -228,17 +223,20 @@ pub fn flatness(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32) -> i
     }
     // 1/16 単位の平均の傾き。粗い量子化ほど、残っている細部も当てにならないので緩める
     let a = 16 * s / (w * h) as i32;
-    let t = 40 + (step(qp) / 80).min(60);
+    let t = (40 + (step(qp) / 80).min(60)) * wide;
     let r = 64 * t * t / (t * t + a * a);
     // 半分より下は切り捨てる
     (2 * r - 64).max(0)
 }
 
+/// 色を重く見る度合い (0..=256)。平らさの二乗で、低いレートほど強い。
+fn color_depth(qp: i32, f: i32) -> i32 {
+    f * f * (qp - 60).clamp(0, 16) >> 8
+}
+
 /// 平らなブロックで色差の qp を下げる量。低いレートでだけ、平らさの二乗で効く。
 fn color_offset(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32) -> i32 {
-    let f = flatness(p, x, y, w, h, qp);
-    let m = 20 * (qp - 60).clamp(0, 16) / 16;
-    m * f * f >> 12
+    (12 * color_depth(qp, flatness(p, x, y, w, h, qp, 1))) >> 8
 }
 
 /// a = (w a + (8 - w) b) / 8
@@ -312,6 +310,48 @@ pub struct Saved {
 }
 
 impl Search<'_, '_> {
+    /// 原画の 8x8 が、色の誤差の目立つ所か (0..=64)。平らな所と、平らな所に接した濃い色の境目 (唇など)。
+    fn color_place(&self, x: usize, y: usize) -> i32 {
+        let o = &self.org.p;
+        let flat = |x: usize, y: usize| flatness(&o[0], x, y, 8, 8, self.pic.qp, 4);
+        let f = flat(x, y);
+        let range = (1..3)
+            .map(|pl| {
+                let (mut lo, mut hi) = (i16::MAX, 0);
+                for j in 0..4 {
+                    for &v in &o[pl].v[(y / 2 + j) * o[pl].w + x / 2..][..4] {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+                (hi - lo) as i32
+            })
+            .max()
+            .unwrap();
+        let g = ((range - 16) * 2).clamp(0, 64);
+        if g <= f {
+            return f;
+        }
+        let near = [(x.saturating_sub(8), y), ((x + 8).min(o[0].w - 8), y), (x, y.saturating_sub(8)), (x, (y + 8).min(o[0].h - 8))];
+        f.max(g * near.iter().map(|&(x, y)| flat(x, y)).max().unwrap() >> 6)
+    }
+
+    /// 色差の歪みの重み。原画の平らさだけで 8x8 ごとに決めるので、分割や予測の選び方では変わらない。
+    fn color_weight(&self, n: &Node) -> f32 {
+        if !self.pic.color {
+            return 1.0;
+        }
+        let (mut s, mut k) = (0.0, 0.0);
+        for y in ((n.y & !7)..n.y + n.h()).step_by(8) {
+            for x in ((n.x & !7)..n.x + n.w()).step_by(8) {
+                let f = self.color_place(x, y);
+                s += (3.0 * color_depth(self.pic.qp, f) as f32 / 256.0).exp2();
+                k += 1.0;
+            }
+        }
+        s / k
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn quant(&self, w: usize, h: usize, rc: &residual::ResCtx, c: &[f32], st: i32, lam: f32) -> residual::Quantized {
         if self.ef.quick { residual::quantize_quick(self.m, w, h, rc, c, st, lam) } else { quantize(self.m, w, h, rc, c, st, lam) }
@@ -646,7 +686,7 @@ impl Search<'_, '_> {
         let (mut j, mut lf, ci) = best.unwrap();
         self.pic.put(0, n, &cand[ci].p, &lf.q[0], lf.tx, lf.nb[0]);
         // 色差
-        let wc = self.wc * self.pic.color_weight();
+        let wc = self.wc * self.color_weight(n);
         let mut bc: Option<(f32, u8, [residual::Quantized; 2], [Vec<i32>; 2])> = None;
         for cm in 0..4u8 {
             let mut s = Cost { m: self.m, c: 0.0 };
@@ -1015,7 +1055,7 @@ impl Search<'_, '_> {
             transform::forward(0, w / 2, h / 2, &res, &mut c);
             let ec = residual::energy(&c);
             let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
-            let wc = self.pic.color_weight();
+            let wc = self.color_weight(n);
             let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / wc);
             j += wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
             other = if pl == 1 { q.nb as u8 + 1 } else { 0 };

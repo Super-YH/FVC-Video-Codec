@@ -35,7 +35,7 @@ pub fn apply(f: &mut Frame, qp: i32, cqp: i32) {
         let f = &*f;
         par_chunks(&mut u, bw, |by, r| {
             for (bx, r) in r.iter_mut().enumerate() {
-                r.0 = flatness(&f.p[0], bx * 8, by * 8, 8, 8, qp);
+                r.0 = flatness(&f.p[0], bx * 8, by * 8, 8, 8, qp, 1);
                 for pl in 0..3 {
                     let (p, n) = (&f.p[pl], if pl == 0 { 8 } else { 4 });
                     let s: i32 = (0..n).map(|j| p.v[(by * n + j) * p.w + bx * n..][..n].iter().map(|&v| v as i32).sum::<i32>()).sum();
