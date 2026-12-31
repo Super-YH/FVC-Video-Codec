@@ -74,7 +74,7 @@ fn realtime_path_matches_encoder() {
         let fr: Vec<Frame> = (0..13).map(|t| picture(w, h, t)).collect();
         for (qp, k) in [(20, 2), (64, 0), (64, 1), (90, 2), (20, 3), (70, 4)] {
             let (k, rd) = if k > 2 { (2, k - 2) } else { (k, 0) };
-            let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, rdoq: k > 1, satd: k > 0 });
+            let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, keep: rd as u8 * 2, rdoq: k > 1, satd: k > 0 });
             let effort = match rd {
                 0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false },
                 _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1 },

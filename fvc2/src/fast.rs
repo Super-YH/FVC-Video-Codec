@@ -25,6 +25,8 @@ pub struct FastCfg {
     pub round: f32,
     /// 細かい探索を打ち切る誤差 (1 画素あたり、量子化幅に対する比)
     pub quiet: f32,
+    /// 動きだけの見積もりと同じ大きさのブロックで、有効バンド数がこれより少なければ分割を調べない (`rd` の経路)
+    pub keep: u8,
     /// 係数の RD 最適化
     pub rdoq: bool,
     /// 最後の決定をアダマール変換後の誤差で行う
@@ -183,7 +185,7 @@ pub struct Ctx<'a> {
     dist: [i32; 2],
     /// 1 画素あたりの絶対差がこれより小さければ、残差は量子化でほぼ消える
     pub quiet: f32,
-    c: FastCfg,
+    pub c: FastCfg,
 }
 
 /// アダマールの絶対値和を絶対差の和の尺度に揃える係数。
@@ -1072,15 +1074,20 @@ pub fn waves(nf: usize, bw: usize, bh: usize, f: impl Fn(usize, usize, usize) + 
 pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c: FastCfg, fz: &Frozen) -> Frame {
     let (w, h) = (org.p[0].w, org.p[0].h);
     let sm = small(&org.p[0]);
-    let refs: Vec<Arc<RefFrame>> = near
-        .iter()
-        .map(|(p, f)| {
-            let r = predict::RefPic::new(f);
-            Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: vec![], mdist: 0 })
-        })
-        .collect();
+    let refs: Vec<Arc<RefFrame>> = std::thread::scope(|s| {
+        let v: Vec<_> = near
+            .iter()
+            .map(|(p, f)| {
+                s.spawn(move || {
+                    let r = predict::RefPic::new(f);
+                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: vec![], mdist: 0 })
+                })
+            })
+            .collect();
+        v.into_iter().map(|t| t.join().unwrap()).collect()
+    });
     let sf = step(qp) as f32 / 16.0;
-    let cx: Vec<Ctx> = refs.chunks(2).map(|r| prepare(org, &sm, poc, r, qp, qp, sf * sf * 0.05, FastCfg { ref2: true, satd: false, quiet: 0.0, ..c }, fz)).collect();
+    let cx: Vec<Ctx> = refs.chunks(2).map(|r| prepare(org, &sm, poc, r, qp, qp, sf * sf * 0.05, FastCfg { ref2: true, satd: false, quiet: 0.03, subpel: 1, ..c }, fz)).collect();
     // 混ぜる重み (Q8) を画素の差 (0..=255) から引く。距離が遠いほど弱い
     let sig = (sf * k).max(2.0);
     let tab = |d: i32| -> Vec<i32> { (0..256).map(|x| (256.0 * if d.abs() == 1 { 0.6 } else { 0.4 } * (-(x * x) as f32 / (2.0 * sig * sig)).exp()) as i32).collect() };
@@ -1125,11 +1132,9 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
                     }
                     for (i, &(mv, g)) in mv.iter().enumerate() {
                         predict::motion(&refs[i].r.p[pl], px, py, bw, bh, mv, pl > 0, &mut t);
-                        for j in 0..bh {
-                            for q in 0..bw {
-                                let (v, u) = (t[j * bw + q], o.v[(py + j) * o.w + px + q] as i32);
-                                let k = tabs[i][(v - u).unsigned_abs().min(255) as usize] * g >> 8;
-                                let a = &mut acc[j * bw + q];
+                        for (j, (acc, t)) in acc.chunks_exact_mut(bw).zip(t.chunks_exact(bw)).enumerate() {
+                            for ((a, &v), &u) in acc.iter_mut().zip(t).zip(&o.v[(py + j) * o.w + px..]) {
+                                let k = tabs[i][(v - u as i32).unsigned_abs().min(255) as usize] * g >> 8;
                                 a.0 += k * v;
                                 a.1 += k;
                             }

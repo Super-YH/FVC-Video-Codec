@@ -19,10 +19,11 @@ Rate control:
   --target-bytes N     still images only: best quality that fits in N bytes
 
 Speed / quality:
-  -p, --preset NAME    ultrafast  fast  medium          real-time path, light deblocking
-                       slow  slower  veryslow  placebo  full RD search
-                       (stills also use the learned filter)
-                       (default: slow for video, slower for still images)
+  -p, --preset NAME    ultrafast                        single-pass real-time path
+                       fast  medium  slow               video: RD search (default: slow)
+                       slower  veryslow                 more candidates, much slower
+                       (still images default to slower; from slow upwards they
+                       also use the learned loop filter)
   --filter MODE        none | deblock | learned         override the preset's loop filter
   --cqp N              chroma quantizer offset (default 4)
   --lambda X           rate-distortion multiplier (default 0.09 video, 0.11 still)
@@ -152,15 +153,17 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
     let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false };
     let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false };
     let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true };
-    let rdme = Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, rdoq: true, satd: true });
+    let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
     let (effort, fast) = match name.as_str() {
-        "ultrafast" => (quick, Some(FastCfg { subpel: 0, small: false, ref2: true, round: 0.28, quiet: 0.07, rdoq: false, satd: false })),
-        "fast" => (quick, Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.07, rdoq: false, satd: true })),
-        "medium" => (quick, Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, rdoq: true, satd: true })),
-        // 動画は波状並列の RD 決定
-        "slow" if video => (v(2, 0, 0, 1), rdme),
-        "slower" if video => (v(3, 1, 1, 2), rdme),
-        "veryslow" | "placebo" if video => (v(5, 2, 1, 4), rdme),
+        // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路
+        "fast" if video => (v(1, 0, 0, 0), rdme(1, 0.08, 8)),
+        "medium" if video => (v(1, 0, 0, 1), rdme(1, 0.065, 4)),
+        "slow" if video => (v(2, 0, 0, 1), rdme(1, 0.065, 3)),
+        "slower" if video => (v(3, 1, 1, 2), rdme(2, 0.035, 0)),
+        "veryslow" | "placebo" if video => (v(5, 2, 1, 4), rdme(2, 0.035, 0)),
+        "ultrafast" => (quick, Some(FastCfg { subpel: 0, small: false, ref2: true, round: 0.28, quiet: 0.07, keep: 0, rdoq: false, satd: false })),
+        "fast" => (quick, Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.07, keep: 0, rdoq: false, satd: true })),
+        "medium" => (quick, Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, keep: 0, rdoq: true, satd: true })),
         "slow" => (e(2, 0, 0, 0), None),
         "slower" => (e(3, 2, 1, 5), None),
         "veryslow" => (e(6, 3, 2, 8), None),

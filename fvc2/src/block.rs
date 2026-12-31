@@ -197,15 +197,29 @@ impl Search<'_, '_> {
         let (x, y) = (n.x >> s, n.y >> s);
         (x, y, (n.w() >> s).min(p.w - x), (n.h() >> s).min(p.h - y))
     }
+    fn save_units(&self, n: &Node) -> Vec<Unit> {
+        let u = &self.pic.un;
+        let (x0, x1) = (n.x / 8, ((n.x + n.w()) / 8).min(u.w));
+        (n.y / 8..((n.y + n.h()) / 8).min(u.h)).flat_map(|j| u.v[j * u.w + x0..j * u.w + x1].iter().copied()).collect()
+    }
+    fn restore_units(&mut self, n: &Node, s: &[Unit]) {
+        let u = &mut self.pic.un;
+        let (x0, x1) = (n.x / 8, ((n.x + n.w()) / 8).min(u.w));
+        for (r, j) in s.chunks(x1 - x0).zip(n.y / 8..) {
+            u.v[j * u.w + x0..j * u.w + x1].copy_from_slice(r);
+        }
+    }
     fn save(&self, n: &Node) -> Saved {
         let px = std::array::from_fn(|pl| {
             let (x, y, w, h) = self.rect(n, pl);
             let p = &self.pic.rec.p[pl];
-            (y..y + h).flat_map(|j| p.v[j * p.w + x..j * p.w + x + w].iter().copied()).collect()
+            let mut v = Vec::with_capacity(w * h);
+            for j in y..y + h {
+                v.extend_from_slice(&p.v[j * p.w + x..j * p.w + x + w]);
+            }
+            v
         });
-        let u = &self.pic.un;
-        let (x0, x1) = (n.x / 8, ((n.x + n.w()) / 8).min(u.w));
-        let un = (n.y / 8..((n.y + n.h()) / 8).min(u.h)).flat_map(|j| u.v[j * u.w + x0..j * u.w + x1].iter().copied()).collect();
+        let un = self.save_units(n);
         Saved { px, un }
     }
     fn restore(&mut self, n: &Node, s: &Saved) {
@@ -216,12 +230,7 @@ impl Search<'_, '_> {
                 p.v[(y + j) * p.w + x..(y + j) * p.w + x + w].copy_from_slice(&s.px[pl][j * w..(j + 1) * w]);
             }
         }
-        let u = &mut self.pic.un;
-        let (x0, x1) = (n.x / 8, ((n.x + n.w()) / 8).min(u.w));
-        let w = x1 - x0;
-        for (k, j) in (n.y / 8..((n.y + n.h()) / 8).min(u.h)).enumerate() {
-            u.v[j * u.w + x0..j * u.w + x1].copy_from_slice(&s.un[k * w..(k + 1) * w]);
-        }
+        self.restore_units(n, &s.un);
     }
 
     fn residual(&self, pl: usize, n: &Node, pred: &[i32], out: &mut Vec<i32>) -> f32 {
@@ -794,7 +803,10 @@ impl Search<'_, '_> {
             return Some((0.0, Tree::Split(Split::None, vec![])));
         }
         let forced = n.x + n.w() > pw || n.y + n.h() > ph;
-        let clean = self.save(n);
+        // 途中の状態に戻すには「未復号」の印だけでよい (画素は印のある所しか読まない)
+        let clean = self.save_units(n);
+        // 今の画素が最良の結果のものか
+        let mut fresh = false;
         let mut best: Option<(f32, Tree)> = None;
         let mut bs = None;
         let mut lim = limit;
@@ -802,25 +814,32 @@ impl Search<'_, '_> {
         let mut simple = false;
         // 動きだけの速い見積もりがこのブロック全体をより細かく分けたなら、葉としては評価しない
         let mut dive = !self.guide.is_empty() && !forced && n.lw > 3 && n.lh > 3;
-        if dive {
+        let mut same = !self.guide.is_empty() && !forced;
+        if same {
             for y in (0..n.h()).step_by(8) {
                 for x in (0..n.w()).step_by(8) {
                     dive &= (self.guide_at(n.x + x, n.y + y).0 as usize) < n.lw.min(n.lh);
+                    same &= self.guide_at(n.x + x, n.y + y).0 as usize >= n.lw.min(n.lh);
                 }
             }
         }
         if !forced && !dive && !(self.ef.fast && self.me.is_none() && n.lw > 6) {
             let (j, lf) = self.leaf(n);
             let j = j + bits[0];
-            simple = lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
+            simple = same && self.me.is_some_and(|m| lf.nb[0] < m.c.keep) || lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
             if j < lim {
                 lim = j;
-                bs = Some(self.save(n));
                 best = Some((j, Tree::Leaf(lf)));
+                fresh = true;
             }
-            self.restore(n, &clean);
         }
         let sps: Vec<(usize, Split)> = [Split::Hor, Split::Ver, Split::Quad].into_iter().enumerate().filter(|&(_, sp)| !(!n.allow(sp) || (forced && sp != Split::Quad) || (sp != Split::Quad && n.bt >= self.ef.bt) || simple)).collect();
+        if fresh && !sps.is_empty() {
+            bs = Some(self.save(n));
+        }
+        if !sps.is_empty() {
+            self.restore_units(n, &clean);
+        }
         if self.par && self.me.is_none() && !self.ef.fast && n.lw.max(n.lh) >= 5 && n.lw.max(n.lh) <= 6 && sps.len() > 1 {
             // 分割の枝を並列に評価する
             let me = &*self;
@@ -859,7 +878,8 @@ impl Search<'_, '_> {
             }
             return best;
         }
-        for (i, sp) in sps {
+        let ns = sps.len();
+        for (k, (i, sp)) in sps.into_iter().enumerate() {
             let mut j = if forced { 0.0 } else { bits[[2, 3, 1][i]] };
             let mut v = vec![];
             let mut ok = true;
@@ -879,15 +899,22 @@ impl Search<'_, '_> {
                     }
                 }
             }
-            if ok && j < lim {
+            fresh = ok && j < lim;
+            if fresh {
                 lim = j;
-                bs = Some(self.save(n));
                 best = Some((j, Tree::Split(sp, v)));
+                if k + 1 < ns {
+                    bs = Some(self.save(n));
+                }
             }
-            self.restore(n, &clean);
+            if k + 1 < ns {
+                self.restore_units(n, &clean);
+            }
         }
-        if let Some(s) = &bs {
-            self.restore(n, s);
+        match &bs {
+            _ if fresh => {}
+            Some(s) => self.restore(n, s),
+            None => self.restore_units(n, &clean),
         }
         best
     }
