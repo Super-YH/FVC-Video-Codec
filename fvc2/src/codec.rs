@@ -42,15 +42,17 @@ pub struct Config {
     pub fast: Option<fast::FastCfg>,
     /// 動画: ブロックごとに実際の歪みとビット数で決める (波状並列)
     pub rd: bool,
+    /// 参照の元になるフレームを、前後のフレームで雑音を減らしてから符号化する (`rd` のときだけ)
+    pub denoise: bool,
     /// 階層 GOP の長さ (1, 2, 4, 8)。1 なら B フレームなし
     pub gop: usize,
     /// qp の差: I フレーム、B フレームの階層 1, 2, 3
-    pub qp_off: [i32; 4],
+    pub qp_off: [i32; 6],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, gop: 1, qp_off: [0; 4] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, denoise: true, gop: 1, qp_off: [0; 6] }
     }
 }
 
@@ -458,7 +460,7 @@ impl Encoder {
         let poc = self.n as i32;
         self.n += 1;
         self.pend.push((poc, f.resized(pad8(self.w), pad8(self.h))));
-        if self.is_intra(poc) || self.pend.len() >= self.cfg.gop.clamp(1, 8) {
+        if self.is_intra(poc) || self.pend.len() >= self.cfg.gop.clamp(1, 32) {
             self.code_gop();
         }
         std::mem::take(&mut self.out)
@@ -512,7 +514,10 @@ impl Encoder {
     /// GOP 1 つを解析する。同じ深さの B は互いに参照しないので同時に、次の GOP の I / P は最も深い B と同時に進める。
     fn code_ahead(&mut self, mut g: Gop, next: Option<&mut Gop>) {
         let nb = g.f.len() - 1;
-        let anchor = g.anchor.take().unwrap_or_else(|| self.analyze_set(&[(&g.f[nb], g.base, 0, true)]).pop().unwrap());
+        let mut next = next;
+        let ahead_f = next.as_mut().map_or(vec![], |n| std::mem::take(&mut n.f));
+        let pool: Vec<&(i32, Frame)> = g.f.iter().chain(&ahead_f).collect();
+        let anchor = g.anchor.take().unwrap_or_else(|| self.analyze_set(&[(&g.f[nb], g.base, 0, true)], &pool).pop().unwrap());
         self.dpb.push(anchor.rec.clone(), true);
         let intra = anchor.ty == FrameType::I;
         // 符号化順の (番号, 深さ, 参照されるか)
@@ -529,15 +534,14 @@ impl Encoder {
         let deep = ord.iter().map(|o| o.1).max().unwrap_or(0);
         let mut ready: Vec<Option<Ready>> = (0..nb).map(|_| None).collect();
         let base = g.f[nb].0;
-        let mut next = next;
         for d in 1..=deep {
             let id: Vec<&(usize, usize, bool)> = ord.iter().filter(|o| o.1 == d).collect();
             let mut set: Vec<(&(i32, Frame), i32, usize, bool)> = id.iter().map(|o| (&g.f[o.0], base, d, o.2)).collect();
             let ahead = d == deep && next.is_some();
             if let (true, Some(n)) = (ahead, &next) {
-                set.push((n.f.last().unwrap(), n.base, 0, true));
+                set.push((ahead_f.last().unwrap(), n.base, 0, true));
             }
-            let mut r = self.analyze_set(&set);
+            let mut r = self.analyze_set(&set, &pool);
             if ahead {
                 next.as_mut().unwrap().anchor = r.pop();
             }
@@ -547,6 +551,9 @@ impl Encoder {
                 }
                 ready[o.0] = Some(r);
             }
+        }
+        if let Some(n) = next {
+            n.f = ahead_f;
         }
         self.finish_gop();
         let mut list = vec![anchor];
@@ -589,11 +596,30 @@ impl Encoder {
     }
 
     /// 互いに参照しないフレームをまとめて解析し、復元する。入力は (画像, 直前の I / P, 深さ, 参照されるか)。
-    fn analyze_set(&self, set: &[(&(i32, Frame), i32, usize, bool)]) -> Vec<Ready> {
+    fn analyze_set(&self, set: &[(&(i32, Frame), i32, usize, bool)], pool: &[&(i32, Frame)]) -> Vec<Ready> {
         let cfg = &self.cfg;
         let mut copies: Vec<Option<Ready>> = vec![];
         let mut tasks = vec![];
-        for &(f, base, depth, refd) in set {
+        // 参照の元になる浅い階層のフレームだけ、前後の原画で雑音を減らしてから符号化する
+        let clean: Vec<Option<Frame>> = set
+            .iter()
+            .map(|&(f, _, depth, refd)| {
+                let k = [1.0, 1.0, 0.6, 0.0][depth.min(3)];
+                if !cfg.denoise || !refd || k == 0.0 {
+                    return None;
+                }
+                let mut near: Vec<&(i32, Frame)> = pool.iter().copied().filter(|p| p.0 != f.0 && (p.0 - f.0).abs() <= 2).collect();
+                near.sort_by_key(|p| (p.0 - f.0).abs());
+                if near.is_empty() {
+                    return None;
+                }
+                let _t = section("temporal filter");
+                let intra = depth == 0 && self.is_intra(f.0);
+                let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
+                Some(fast::denoise(&f.1, f.0, &near, (cfg.qp + off).clamp(0, 127), k, cfg.fast.unwrap(), frozen()))
+            })
+            .collect();
+        for (&(f, base, depth, refd), cl) in set.iter().zip(&clean) {
             let (poc, org) = (f.0, &f.1);
             let intra = depth == 0 && self.is_intra(poc);
             let refs = if intra { vec![] } else { self.dpb.refs(poc) };
@@ -605,8 +631,9 @@ impl Encoder {
                 continue;
             }
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
-            let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(3)] } else { 0 };
+            let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
             let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained())));
+            let org = cl.as_ref().unwrap_or(org);
             tasks.push(Task { org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, 127), refs, fz });
             copies.push(None);
         }
@@ -661,7 +688,7 @@ impl Encoder {
             return;
         }
         let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
-        let off = if intra { self.cfg.qp_off[0] } else if depth > 0 { self.cfg.qp_off[depth.min(3)] } else { 0 };
+        let off = if intra { self.cfg.qp_off[0] } else if depth > 0 { self.cfg.qp_off[depth.min(5)] } else { 0 };
         let qp = (self.cfg.qp + off).clamp(0, 127);
         let cqp = (qp + self.cfg.cqp_off).clamp(0, 127);
         let cfg = self.cfg.clone();
@@ -883,7 +910,7 @@ impl<'a> Decoder<'a> {
                 return Ok(None);
             }
             self.decode()?;
-            if self.wait.len() > 32 {
+            if self.wait.len() > 80 {
                 return Err("corrupt display order".into());
             }
         }

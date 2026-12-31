@@ -79,7 +79,7 @@ fn realtime_path_matches_encoder() {
                 0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false },
                 _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1 },
             };
-            let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, 8][k], qp_off: [-5, 4, 7, 9], keyint: 10, ..Config::default() };
+            let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-5, 4, 7, 9, 10, 11], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);
             assert_eq!(t[10], FrameType::I);
             assert!(w < 100 || t.contains(&FrameType::B) == (k > 0));

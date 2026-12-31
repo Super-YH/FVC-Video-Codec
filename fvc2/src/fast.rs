@@ -1066,3 +1066,85 @@ pub fn waves(nf: usize, bw: usize, bh: usize, f: impl Fn(usize, usize, usize) + 
         }
     });
 }
+
+/// 参照の元になるフレームの雑音を、動きを合わせた前後の原画との加重平均で減らす。
+/// `near`: 近い順の原画 (高々 4 枚)。画素の差が量子化幅に比べて小さいほど強く混ぜる。
+pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c: FastCfg, fz: &Frozen) -> Frame {
+    let (w, h) = (org.p[0].w, org.p[0].h);
+    let sm = small(&org.p[0]);
+    let refs: Vec<Arc<RefFrame>> = near
+        .iter()
+        .map(|(p, f)| {
+            let r = predict::RefPic::new(f);
+            Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: vec![], mdist: 0 })
+        })
+        .collect();
+    let sf = step(qp) as f32 / 16.0;
+    let cx: Vec<Ctx> = refs.chunks(2).map(|r| prepare(org, &sm, poc, r, qp, qp, sf * sf * 0.05, FastCfg { ref2: true, satd: false, quiet: 0.0, ..c }, fz)).collect();
+    // 混ぜる重み (Q8) を画素の差 (0..=255) から引く。距離が遠いほど弱い
+    let sig = (sf * k).max(2.0);
+    let tab = |d: i32| -> Vec<i32> { (0..256).map(|x| (256.0 * if d.abs() == 1 { 0.6 } else { 0.4 } * (-(x * x) as f32 / (2.0 * sig * sig)).exp()) as i32).collect() };
+    let tabs: Vec<Vec<i32>> = refs.iter().map(|r| tab(r.poc - poc)).collect();
+    let mut out = Frame::new(w, h);
+    let [a, b, d] = &mut out.p;
+    let mut rows: Vec<_> = a.v.chunks_mut(16 * w).zip(b.v.chunks_mut(8 * (w / 2))).zip(d.v.chunks_mut(8 * (w / 2))).map(|((a, b), c)| [a, b, c]).collect();
+    par_chunks(&mut rows, 1, |by, r| {
+        let r = &mut r[0];
+        let y = by * 16;
+        let mut left = [(0, 0); 4];
+        let mut t = vec![];
+        for x in (0..w).step_by(16) {
+            // 端のはみ出しは 8 画素単位なので、ブロックを 8x8 に落とす
+            let l = if x + 16 <= w && y + 16 <= h { 4 } else { 3 };
+            for (dx, dy) in [(0, 0), (8, 0), (0, 8), (8, 8)].into_iter().take(if l == 4 { 1 } else { 4 }) {
+                let n = Node { x: x + dx, y: y + dy, lw: l, lh: l, bt: 0 };
+                if n.x >= w || n.y >= h {
+                    continue;
+                }
+                let mut mv = vec![];
+                for i in 0..refs.len() {
+                    let cx = &cx[i / 2];
+                    let mut cand = cx.starts(&n, i % 2);
+                    cand.extend([left[i], (0, 0)]);
+                    let p = cx.search(&n, (i % 2) as u8, &cand, left[i]);
+                    left[i] = (p.src.mv.0 as i32, p.src.mv.1 as i32);
+                    // 動きが合っていないブロックは弱める
+                    let e = p.j / (n.w() * n.h()) as f32 / sig;
+                    mv.push((left[i], if e < 0.6 { 256 } else if e < 1.2 { 128 } else { 32 }));
+                }
+                for pl in 0..3 {
+                    let s = (pl > 0) as usize;
+                    let o = &org.p[pl];
+                    let (bw, bh) = (n.w() >> s, n.h() >> s);
+                    let (px, py) = (n.x >> s, n.y >> s);
+                    let mut acc = vec![(0i32, 256i32); bw * bh];
+                    for j in 0..bh {
+                        for i in 0..bw {
+                            acc[j * bw + i].0 = 256 * o.v[(py + j) * o.w + px + i] as i32;
+                        }
+                    }
+                    for (i, &(mv, g)) in mv.iter().enumerate() {
+                        predict::motion(&refs[i].r.p[pl], px, py, bw, bh, mv, pl > 0, &mut t);
+                        for j in 0..bh {
+                            for q in 0..bw {
+                                let (v, u) = (t[j * bw + q], o.v[(py + j) * o.w + px + q] as i32);
+                                let k = tabs[i][(v - u).unsigned_abs().min(255) as usize] * g >> 8;
+                                let a = &mut acc[j * bw + q];
+                                a.0 += k * v;
+                                a.1 += k;
+                            }
+                        }
+                    }
+                    let y0 = y >> s;
+                    for j in 0..bh {
+                        for q in 0..bw {
+                            let (a, k) = acc[j * bw + q];
+                            r[pl][(py - y0 + j) * o.w + px + q] = ((a + k / 2) / k) as i16;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    out
+}

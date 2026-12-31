@@ -29,8 +29,11 @@ Speed / quality:
 
 Video:
   --keyint N           distance between I frames (default 250, 0 = first frame only)
-  --gop N              hierarchical group length: 1 (no B frames), 2, 4, 8 (default 8)
-  --qpoff I,B1,B2,B3   qp offsets of I and the B levels (default -5,3,5,7)
+  --gop N              hierarchical group length: 1 (no B frames), 2, 4, 8, 16, 32
+                       (default 16 for slow and above, 8 otherwise)
+  --qpoff I,B1..B5     qp offsets of I and the five B levels
+  --no-denoise         do not temporally filter reference frames before coding
+                       (slow and above; the filter averages out noise)
   --frames N           stop after N frames
   --seek N             skip the first N frames
 
@@ -77,6 +80,7 @@ struct Opt {
     keyint: Option<usize>,
     gop: Option<usize>,
     qpoff: Option<Vec<i32>>,
+    no_denoise: bool,
     target: Option<usize>,
     frames: Option<usize>,
     seek: usize,
@@ -123,10 +127,11 @@ fn opts(a: &[String]) -> R<Opt> {
             "--qpoff" => o.qpoff = Some(v()?.split(',').map(|s| num(k, s)).collect::<R<Vec<i32>>>()?),
             "--lambda" => o.lambda = Some(num(k, v()?)?),
             "--keyint" => o.keyint = Some(num(k, v()?)?),
+            "--no-denoise" => o.no_denoise = true,
             "--gop" => {
                 o.gop = Some(num(k, v()?)?);
-                if !matches!(o.gop, Some(1 | 2 | 4 | 8)) {
-                    return Err("--gop must be 1, 2, 4 or 8".into());
+                if !matches!(o.gop, Some(1 | 2 | 4 | 8 | 16 | 32)) {
+                    return Err("--gop must be 1, 2, 4, 8, 16 or 32".into());
                 }
             }
             "--target-bytes" => o.target = Some(num(k, v()?)?),
@@ -170,9 +175,10 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         filter: o.filter.unwrap_or(if fast.is_some() { 2 } else { 1 }),
         keyint: o.keyint.unwrap_or(250),
         fast,
+        denoise: !o.no_denoise,
         rd: fast.is_some() && !effort.fast,
-        gop: if video { o.gop.unwrap_or(8) } else { 1 },
-        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 4]>::try_from) { v } else if video { [-5, 3, 5, 7] } else { [0; 4] },
+        gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 16 }) } else { 1 },
+        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-5, 3, 5, 7, 8, 9] } else if video { [-5, 3, 6, 9, 11, 12] } else { [0; 6] },
         ..d
     };
     (c, name)
