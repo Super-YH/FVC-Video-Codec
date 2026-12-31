@@ -480,6 +480,10 @@ pub struct Cost<'a> {
 }
 
 impl Bits for Cost<'_> {
+    fn raw(&mut self, p: u32, v: u32) -> u32 {
+        self.c += cost_of(p, v);
+        v
+    }
     #[inline]
     fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32 {
         self.c += self.m.cost(cls, ctx, sel, v);

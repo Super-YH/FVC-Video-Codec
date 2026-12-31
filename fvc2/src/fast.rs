@@ -860,7 +860,7 @@ fn merge(t: Tree, n: &Node) -> Tree {
     let mut f: Option<&Leaf> = None;
     for c in v {
         let Tree::Leaf(l) = c else { return t };
-        if l.nb != [0; 3] || l.src[0].mode != MODE_INTER || f.is_some_and(|f| f.src != l.src || f.blend != l.blend) {
+        if l.nb != [0; 3] || !l.lines.is_empty() || l.src[0].mode != MODE_INTER || f.is_some_and(|f| f.src != l.src || f.blend != l.blend) {
             return t;
         }
         f = Some(l);

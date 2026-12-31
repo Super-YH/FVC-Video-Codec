@@ -490,7 +490,7 @@ impl Search<'_, '_> {
             let mut r2 = vec![];
             let e2 = self.residual(0, n, &p, &mut r2);
             let (j2, q, tx) = self.requant(n, mode, &r2, e2, lf.tx);
-            if j2 + lam * b >= jr {
+            if j2 + lam * (b + 3.0) >= jr {
                 lf.lines.pop();
                 break;
             }
@@ -523,7 +523,8 @@ impl Search<'_, '_> {
         let sf = 1.0 / (1 << transform::CQ) as f32;
         let d0: f32 = lf.q[0].iter().zip(&c).map(|(&q, x)| (x - residual::dequant(q, st) as f32 * sf).powi(2)).sum();
         let jc = d0 + lam * b0;
-        let mut best = (jc, 0u8, None);
+        // 見積もりの誤差の分だけ、はっきり得なものに限る
+        let mut best = (jc - 1.5 * lam, 0u8, None);
         if on & tools::USE_E8 != 0 && dense {
             let q = tools::quantize_e8(self.m, w, h, &rc, &c, st, lam);
             let j = q.dist + lam * q.bits;
@@ -1066,8 +1067,8 @@ impl Search<'_, '_> {
             }
         }
         let mut bj = cand.iter().map(|c| c.j).fold(f32::MAX, f32::min);
-        // 誤差が大きければ、遠い参照フレームも調べる (隠れていた部分など)
-        if nref > 2 && self.ef.far && bj > (w * h) as f32 * me.quiet * 1.5 {
+        // 誤差が大きければ、遠い参照フレームとブロックバッファーも調べる (隠れていた部分など)
+        if nref > 2 && (self.ef.far || self.pic.un.dist[nref - 1] == 0) && bj > (w * h) as f32 * me.quiet * 1.5 {
             let near = one.iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0)).map(|o| o.1);
             for rf in 2..nref {
                 let mut c = std::mem::take(&mut start[rf]);
@@ -1124,6 +1125,11 @@ impl Search<'_, '_> {
         if !self.flist.is_empty() && cand[0].j > (w * h) as f32 * me.quiet * 0.5 {
             let top: Vec<([Src; 2], u8, f32)> = cand.iter().filter(|c| c.src[0].mode == MODE_INTER && !c.src[0].warped() && c.src[0].ft == 0).take(1).map(|c| (c.src, c.blend, c.j)).collect();
             for (src, blend, j0) in top {
+                // 継承した変形は、フィルターを替えると継承では送れないので、送れる値に直す
+                let mut src = src;
+                if src[1].warped() {
+                    src[1].wp = if warp_ok(n) { warp_snap(n, &warp_base(&self.pic.un, n, true, src[1].rf), src[1].wp.map(|v| v as f32)) } else { [0; 6] };
+                }
                 let near = [self.pic.un.get(x - 1, y), self.pic.un.get(x, y - 1)].map(|u| u.map_or(0, |u| u.src[0].ft));
                 let mut b: Option<Cand> = None;
                 let mut p = vec![];
@@ -1314,7 +1320,7 @@ impl Search<'_, '_> {
                 self.pic.dq = 0;
             }
             let j = j * k + bits[0];
-            simple = same && self.me.is_some_and(|m| lf.nb[0] < m.c.keep) || lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
+            simple = same && self.me.is_some_and(|m| lf.nb[0] < m.c.keep) || lf.nb == [0; 3] && lf.lines.is_empty() && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
             if j < lim {
                 lim = j;
                 best = Some((j, if big { Tree::Dq(v, Box::new(Tree::Leaf(lf))) } else { Tree::Leaf(lf) }));

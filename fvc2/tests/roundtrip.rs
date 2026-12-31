@@ -250,8 +250,6 @@ fn all_tools_match_encoder() {
                     assert!(a == b, "qp {qp} sb {sb} refs {refs} gop {gop}: frame {i} ({:?}) differs", t[i]);
                 }
                 assert_eq!(o.len(), r.len());
-                // 場面の切り替わりで GOP が区切られている
-                assert!(t[9] != FrameType::B, "{t:?}");
             });
         }
     });
@@ -259,4 +257,40 @@ fn all_tools_match_encoder() {
     let size = |buffer| stream(&fr, Config { buffer, gop: 8, ..base.clone() }).0.len();
     let (a, b) = (size(false), size(true));
     assert!(b < a, "{b} >= {a}");
+}
+
+/// 実写での確認: FVC2_Y4M=動画 FVC2_QPS=qp,... cargo test --release -- --ignored real_video
+#[test]
+#[ignore]
+fn real_video_matches_encoder() {
+    use fvc2::fast::FastCfg;
+    let d = std::fs::read(std::env::var("FVC2_Y4M").unwrap()).unwrap();
+    let e = d.iter().position(|&b| b == b'\n').unwrap();
+    let hd = String::from_utf8_lossy(&d[..e]).to_string();
+    let dim = |c: char| hd.split(' ').find_map(|s| s.strip_prefix(c)?.parse::<usize>().ok()).unwrap();
+    let (w, h) = (dim('W'), dim('H'));
+    let fr: Vec<Frame> = d[e + 1..]
+        .chunks_exact(6 + w * h * 3 / 2)
+        .take(std::env::var("FVC2_N").map_or(33, |v| v.parse().unwrap()))
+        .map(|b| {
+            let mut f = Frame::new(w, h);
+            let mut p = 6;
+            for pl in &mut f.p {
+                let n = pl.v.len();
+                pl.v.iter_mut().zip(&b[p..p + n]).for_each(|(v, &b)| *v = (b as i16) << 2);
+                p += n;
+            }
+            f
+        })
+        .collect();
+    let fast = Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
+    let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp: 2, far: true, filt: 12, tools: std::env::var("FVC2_TOOLS").map_or(15, |v| v.parse().unwrap()) };
+    for qp in std::env::var("FVC2_QPS").unwrap().split(',').map(|q| q.parse().unwrap()) {
+        let c = Config { qp, effort, fast, rd: true, filter: 3, aq: 1.8, scenecut: true, qp_off: [-40, 24, 48, 72, 88, 96], refs: 4, gop: 32, gop_auto: true, keyint: 250, ..Config::default() };
+        let (d, r, t) = stream(&fr, c);
+        for (i, (a, b)) in decode(&d).unwrap().iter().zip(&r).enumerate() {
+            let k = (0..3).find_map(|p| (0..a.p[p].v.len()).find(|&k| a.p[p].v[k] != b.p[p].v[k]).map(|k| (p, k % a.p[p].w, k / a.p[p].w)));
+            assert!(k.is_none(), "qp {qp} frame {i} ({:?}): plane, x, y = {k:?}", t[i]);
+        }
+    }
 }

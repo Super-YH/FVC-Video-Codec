@@ -196,9 +196,10 @@ fn sbs(w: usize, h: usize, lw: usize) -> impl Iterator<Item = Node> {
 }
 
 /// 有効な係数を持つ葉があるか。
+/// 量子化幅を使う葉があるか (係数、または強さが量子化幅で決まる線画)。
 fn has_coef(t: &Tree) -> bool {
     match t {
-        Tree::Leaf(l) => l.nb != [0; 3],
+        Tree::Leaf(l) => l.nb != [0; 3] || !l.lines.is_empty(),
         Tree::Split(_, v) => v.iter().any(has_coef),
         Tree::Dq(_, t) => has_coef(t),
     }
@@ -227,7 +228,9 @@ fn write_tree(s: &mut Enc, un: &mut Units, fc: &FrameCtx, dq: &mut i32, n: &Node
             if fc.ktx && dq_big(n) {
                 *dq = code_dq(s, *dq, want);
             }
+            let want = (lf.src, lf.blend, lf.lap);
             code_leaf(s, un, fc, n, lf);
+            debug_assert!(want == (lf.src, lf.blend, lf.lap), "prediction cannot be coded: {want:?}");
             un.fill(n.x, n.y, n.w(), n.h(), unit_of(n, lf));
         }
         Tree::Split(sp, v) => {
@@ -515,9 +518,6 @@ struct Header {
     len: usize,
 }
 
-/// `Side::dst` の印: I フレームでもバッファーを空にしない (場面の切り替わり)。
-const KEEP: u8 = 128;
-
 /// 付随情報: 最初のバイトが中身の種類。
 #[derive(Default)]
 struct Side {
@@ -691,6 +691,8 @@ pub struct Encoder {
     /// 直前の入力の縮小画像と、今の GOP で積もった動きの誤差
     prev_small: Option<Plane>,
     moved: f32,
+    /// ためているフレームの中で場面が切り替わったか
+    cut: bool,
     /// ブロックバッファーと、今の場面のページ
     store: Option<Arc<Store>>,
     page: u8,
@@ -706,7 +708,7 @@ impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
         // 最速の経路は、色差の刻みをブロックごとに変えない
         let cfg = Config { color: cfg.color && (cfg.fast.is_none() || cfg.rd), ..cfg };
-        Encoder { w, h, dpb: Dpb::new(cfg.refs), cuts: vec![], prev_small: None, moved: 0.0, store: None, page: 0, cfg, n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, bank: Bank::fixed(), learned: vec![], slot: dict::FIXED as u8, gjob: None, out: vec![], record: false }
+        Encoder { w, h, dpb: Dpb::new(cfg.refs), cuts: vec![], prev_small: None, moved: 0.0, cut: false, store: None, page: 0, cfg, n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, bank: Bank::fixed(), learned: vec![], slot: dict::FIXED as u8, gjob: None, out: vec![], record: false }
     }
 
     fn finish_job(&mut self) {
@@ -730,23 +732,24 @@ impl Encoder {
             if let Some(p) = &self.prev_small {
                 let (inter, intra) = fast::activity(&s, p);
                 if self.cfg.scenecut && inter > 0.6 * intra && inter > 24.0 {
-                    // 前の場面をここまでで閉じる
-                    self.code_gop();
-                    self.cuts.push(poc);
-                    self.moved = 0.0;
+                    self.cut = true;
                 } else {
                     self.moved += inter / (intra + 4.0);
                 }
             }
             if self.cfg.gop_auto {
-                // 予測の外れが積もるほど早く区切る。長さは 8 の倍数を優先する
+                // 予測の外れが積もっていなければ 16 枚より長くする
                 let n = self.pend.len() + 1;
-                full |= n >= 8 && n % 8 == 0 && self.moved * (n * 2) as f32 / n as f32 > 1.6;
+                full |= n >= 16 && n % 8 == 0 && self.moved > 1.6;
             }
             self.prev_small = Some(s);
         }
         self.pend.push((poc, f));
         if self.is_intra(poc) || full {
+            // 切り替わりを含む GOP は区切らず (間の B は両側の場面を参照できる)、次の I / P でバッファーのページを替える
+            if std::mem::take(&mut self.cut) {
+                self.cuts.push(poc);
+            }
             self.code_gop();
             self.moved = 0.0;
         }
@@ -765,7 +768,7 @@ impl Encoder {
     }
 
     fn is_intra(&self, poc: i32) -> bool {
-        poc == 0 || self.cuts.contains(&poc) || (self.cfg.keyint > 0 && poc as usize % self.cfg.keyint == 0)
+        poc == 0 || (self.cfg.keyint > 0 && poc as usize % self.cfg.keyint == 0)
     }
 
     /// ためたフレームを、最後の 1 枚 (I / P) → 間を 2 分する B の順に符号化する。
@@ -931,23 +934,25 @@ impl Encoder {
             .collect();
         for ((&(f, base, depth, refd), cl), dq) in set.iter().zip(&clean).zip(dqs) {
             let (poc, org) = (f.0, &f.1);
-            let mut intra = depth == 0 && self.is_intra(poc);
+            let intra = depth == 0 && self.is_intra(poc);
             let cut = depth == 0 && self.cuts.contains(&poc);
             let mut ops = vec![];
             let sm = fast::small(&org.p[0]);
             if cfg.buffer && self.store.is_none() {
                 self.store = Some(Arc::new(Store::new(org.p[0].w, org.p[0].h)));
             }
-            if intra && !cut {
+            if intra {
                 // 決まった間隔の I フレームでは、途中から再生できるようにバッファーも空にする
                 self.store = cfg.buffer.then(|| Arc::new(Store::new(org.p[0].w, org.p[0].h)));
                 self.page = 0;
             }
-            if let (Some(s), true) = (&self.store, cut) {
-                // 前に出た場面に戻ったなら、そのページを参照する P フレームにする。そうでなければ次のページへ移る
+            if let (Some(s), true) = (&self.store, cut && !intra) {
+                // 前に出た場面に戻ったなら、そのページを参照する。そうでなければ次のページへ移る
                 let hit = (0..s.len() as u8).filter_map(|k| Some((k, buffer_error(&sm, &s.reference(k as usize, true)?.small)))).min_by(|a, b| a.1.total_cmp(&b.1));
                 match hit {
-                    Some((k, e)) if e < 0.5 => (intra, self.page) = (false, k),
+                    Some((k, e)) if e < 0.5 => {
+                        self.page = k;
+                    }
                     _ => {
                         self.page = (0..s.len() as u8).find(|&k| s.page(k as usize).is_none()).unwrap_or((self.page + 1) % s.len() as u8);
                         if s.page(self.page as usize).is_some() {
@@ -989,7 +994,7 @@ impl Encoder {
             }
             let sm = if cl.is_some() { fast::small(&org.p[0]) } else { sm };
             let store = self.store.clone();
-            tasks.push(Task { bank: self.bank.clone(), upd, store, page, dst: if depth > 0 { 0 } else if intra && cut { self.page | KEEP } else { self.page }, ops, org, small: sm, poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, QP_MAX), refs, fz, dqs: dq.clone() });
+            tasks.push(Task { bank: self.bank.clone(), upd, store, page, dst: if depth > 0 { 0 } else { self.page }, ops, org, small: sm, poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, QP_MAX), refs, fz, dqs: dq.clone() });
             copies.push(None);
         }
         let mut done = vec![];
@@ -1158,7 +1163,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let gains = if cfg.pqmf { pqmf::fit(&mut rec.p[0], &t.org.p[0], t.refs.first().map(|r| &r.f.p[0]), st, lambda(cfg, t.qp)) } else { None };
     let paint = repainted(&mut rec, t.org, t.qp, cqp, cfg);
     let anchor = t.ty != FrameType::B;
-    let store = t.store.filter(|_| anchor).map(|s| Arc::new(s.update(&rec, t.refs.first().map(|r| &r.f), (t.dst & !KEEP) as usize, st, &t.ops)));
+    let store = t.store.filter(|_| anchor).map(|s| Arc::new(s.update(&rec, t.refs.first().map(|r| &r.f), t.dst as usize, st, &t.ops)));
     let nref = t.refs.len();
     let (mvs, mdist) = if nref > 0 { (Arc::new(motion_field(&d.un, t.poc, &t.refs)), t.poc - t.refs[0].poc) } else { (Arc::default(), 0) };
     let mut head = frame_header(t.ty, t.qp, &Config { dirtx: false, ..cfg.clone() }, filt, t.refd, t.poc - t.base);
@@ -1445,11 +1450,11 @@ impl<'a> Decoder<'a> {
                 repaint::apply(&mut f, hd.qp, hd.cqp);
             }
             if hd.video && anchor && self.buffered {
-                let s = match self.store.take().filter(|_| !intra || side.dst & KEEP != 0) {
+                let s = match self.store.take().filter(|_| !intra) {
                     Some(s) => s,
                     None => Arc::new(Store::new(w, h)),
                 };
-                self.store = Some(Arc::new(s.update(&f, prev.map(|r| &r.f), (side.dst & !KEEP) as usize, st, &side.ops)));
+                self.store = Some(Arc::new(s.update(&f, prev.map(|r| &r.f), side.dst as usize, st, &side.ops)));
             }
             RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist, buf: false }
         };

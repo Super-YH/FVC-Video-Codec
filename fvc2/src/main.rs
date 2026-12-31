@@ -30,8 +30,14 @@ Speed / quality:
 
 Video:
   --keyint N           distance between I frames (default 250, 0 = first frame only)
-  --gop N              hierarchical group length: 1 (no B frames), 2, 4, 8, 16, 32
-                       (default 16 for slow and above, 8 otherwise)
+  --gop N|auto[:MAX]   group length 1-64 (1 = no B frames); auto picks 16..MAX by motion
+                       (default auto:32; ultrafast 8)
+  --refs N             reference frames, 1-8 (default 4)
+  --sb N               superblock size 64 | 128 | 256 | auto (128 above 640x480)
+  --tools LIST         all | none | any of e8,tns,band,line (default all from medium up)
+  --no-buffer          do not keep blocks in the block buffer (returning scenes/background)
+  --no-pqmf            no in-loop correction of the PQMF band images
+  --no-scenecut        do not detect scene cuts (a cut switches the block buffer page)
   --qpoff I,B1..B5     qp offsets of I and the five B levels
   --aq F               strength of per-block qp from temporal importance, 0 = off [1.8]
   --no-flat            do not weight colour in flat areas nor repaint them (low bitrates)
@@ -235,10 +241,10 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         sb: o.sb,
         buffer: !o.no_buffer,
         pqmf: !o.no_pqmf,
-        gop_auto: video && o.gop_auto,
+        gop_auto: video && (o.gop_auto || o.gop.is_none() && !effort.fast),
         scenecut: video && !o.no_scenecut,
         rd: fast.is_some() && !effort.fast,
-        gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 16 }) } else { 1 },
+        gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 32 }) } else { 1 },
         qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-40, 24, 40, 56, 64, 72] } else if video { [-40, 24, 48, 72, 88, 96] } else { [0; 6] },
         ..d
     };

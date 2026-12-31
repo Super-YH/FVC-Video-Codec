@@ -110,7 +110,21 @@ pub fn fit(w: usize, h: usize, res: &[i32], st: i32) -> Option<Line> {
     let nb = 2 * s; // 投影の箱 (1 画素)
     let step = if s > 32 { 2 } else { 1 };
     let tot: i64 = res.iter().map(|&v| (v * v) as i64).sum();
-    for dir in (0..32).step_by(3 - step) {
+    // 勾配の向きのそろい方から線の向きを直接求める。そろっていなければ線ではない
+    let (mut gx, mut gy, mut gz) = (0f32, 0f32, 0f32);
+    for (a, b) in res.chunks_exact(w).zip(res[w..].chunks_exact(w)) {
+        for x in 0..w - 1 {
+            let (u, v) = (a[x + 1] - a[x] + b[x + 1] - b[x], b[x] - a[x] + b[x + 1] - a[x + 1]);
+            gx += (u * u) as f32;
+            gy += (v * v) as f32;
+            gz += (u * v) as f32;
+        }
+    }
+    if (gx - gy).hypot(2.0 * gz) < 0.35 * (gx + gy) {
+        return None;
+    }
+    let mid = (0.5 * (2.0 * gz).atan2(gx - gy) / std::f32::consts::PI * 32.0).round() as i32;
+    for dir in (mid - 2..=mid + 2).map(|d| d.rem_euclid(32) as usize) {
         let (c, n) = DIR[dir];
         let (mut a, mut k) = (vec![0f32; nb], vec![0f32; nb]);
         for y in (0..h).step_by(step) {
@@ -178,7 +192,7 @@ pub fn fit(w: usize, h: usize, res: &[i32], st: i32) -> Option<Line> {
                 let mut t = l;
                 match k {
                     0 => t.off = (t.off + d).clamp(-47, 47),
-                    1 => t.dir = (t.dir as i8 + d).clamp(0, 31) as u8,
+                    1 => t.dir = (t.dir as i8 + d).rem_euclid(32) as u8,
                     2 => t.bend = (t.bend + d).clamp(-3, 3),
                     // 曲げると線の平均の位置も動くので、ずれで打ち消す
                     4 => (t.bend, t.off) = ((t.bend + d).clamp(-3, 3), (t.off - d).clamp(-47, 47)),
