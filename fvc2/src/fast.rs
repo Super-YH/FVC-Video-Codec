@@ -994,28 +994,44 @@ pub fn apply_filter(kind: u8, f: Frame, un: &Units, qp: i32, cqp: i32) -> Option
     }
 }
 
-/// 行ごとの波状並列: 行 y の x 番目は、行 y-1 の x+1 番目までが終わってから処理する。
-pub fn wavefront(bw: usize, bh: usize, f: impl Fn(usize, usize) + Sync) {
-    use std::sync::atomic::{AtomicUsize, Ordering::*};
-    let done: Vec<AtomicUsize> = (0..bh).map(|_| AtomicUsize::new(0)).collect();
-    let next = AtomicUsize::new(0);
+/// 波状並列: 各フレームの行 y の x 番目は、行 y-1 の x+1 番目までが終わってから処理する。
+/// 複数のフレームを同時に進め、手の空いたスレッドは処理できるブロックを順に取る。
+pub fn waves(nf: usize, bw: usize, bh: usize, f: impl Fn(usize, usize, usize) + Sync) {
+    use std::sync::{Condvar, Mutex};
+    struct St {
+        /// 行ごとの (終わった個数, 処理中か)
+        row: Vec<(usize, bool)>,
+        left: usize,
+    }
+    let st = Mutex::new(St { row: vec![(0, false); nf * bh], left: nf * bw * bh });
+    let cv = Condvar::new();
     std::thread::scope(|s| {
-        for _ in 0..threads().min(bh) {
-            s.spawn(|| loop {
-                let y = next.fetch_add(1, Relaxed);
-                if y >= bh {
-                    break;
-                }
-                for x in 0..bw {
-                    if y > 0 {
-                        let mut k = 0u32;
-                        while done[y - 1].load(Acquire) < (x + 2).min(bw) {
-                            k += 1;
-                            if k < 200 { std::hint::spin_loop() } else { std::thread::yield_now() }
-                        }
+        for _ in 0..threads().min(nf * bh.min(bw.div_ceil(2))) {
+            s.spawn(|| {
+                let mut g = st.lock().unwrap();
+                let mut last = usize::MAX; // 直前に処理した行 (キャッシュに残っているので優先する)
+                loop {
+                    if g.left == 0 {
+                        return;
                     }
-                    f(x, y);
-                    done[y].store(x + 1, Release);
+                    let ok = |g: &St, r: usize| {
+                        let (d, busy) = g.row[r];
+                        !busy && d < bw && (r % bh == 0 || g.row[r - 1].0 >= (d + 2).min(bw))
+                    };
+                    let r = if last < nf * bh && ok(&g, last) { Some(last) } else { (0..nf * bh).find(|&r| ok(&g, r)) };
+                    let Some(r) = r else {
+                        g = cv.wait(g).unwrap();
+                        continue;
+                    };
+                    g.row[r].1 = true;
+                    let x = g.row[r].0;
+                    drop(g);
+                    f(r / bh, x, r % bh);
+                    g = st.lock().unwrap();
+                    g.row[r] = (x + 1, false);
+                    g.left -= 1;
+                    last = r;
+                    cv.notify_all();
                 }
             });
         }
