@@ -87,8 +87,11 @@ struct Opt {
     no_denoise: bool,
     no_flat: bool,
     no_scenecut: bool,
+    no_buffer: bool,
+    no_pqmf: bool,
     gop_auto: bool,
     refs: Option<usize>,
+    tools: Option<u8>,
     sb: usize,
     aq: Option<f32>,
     target: Option<usize>,
@@ -99,6 +102,9 @@ struct Opt {
     no_psnr: bool,
     pos: Vec<String>,
 }
+
+/// --tools の名前と `Effort::tools` のビット
+const TOOLS: [(&str, u8); 4] = [("e8", 1), ("tns", 2), ("band", 4), ("line", 8)];
 
 const PRESETS: [&str; 7] = ["ultrafast", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
 
@@ -165,6 +171,15 @@ fn opts(a: &[String]) -> R<Opt> {
                     _ => return Err("--sb must be 64, 128, 256 or auto".into()),
                 }
             }
+            "--tools" => {
+                let mut t = 0;
+                for s in v()?.split(',').filter(|s| !s.is_empty() && *s != "none") {
+                    t |= if s == "all" { 15 } else { TOOLS.iter().find(|t| t.0 == s).ok_or(format!("unknown tool {s} (all, none, e8, tns, band, line)"))?.1 };
+                }
+                o.tools = Some(t);
+            }
+            "--no-buffer" => o.no_buffer = true,
+            "--no-pqmf" => o.no_pqmf = true,
             "--no-scenecut" => o.no_scenecut = true,
             "--target-bytes" => o.target = Some(num(k, v()?)?),
             "--frames" => o.frames = Some(num(k, v()?)?),
@@ -185,7 +200,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
     let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 };
     let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes } else { 0 }, far: bi > 0, filt: if bi > 0 { 12 } else { 0 }, tools: if bi > 0 { 15 } else { 0 } };
     let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
-    let (effort, fast) = match name.as_str() {
+    let (mut effort, fast) = match name.as_str() {
         // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路
         "fast" if video => (v(1, 0, 0, 0), rdme(1, 0.08, 8)),
         "medium" if video => (v(1, 0, 0, 1), rdme(1, 0.065, 4)),
@@ -200,6 +215,9 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         "veryslow" => (e(6, 3, 2, 8), None),
         _ => (e(12, 3, 12, 12), None),
     };
+    if let Some(t) = o.tools.filter(|_| !effort.fast) {
+        effort.tools = t;
+    }
     let d = Config::default();
     let c = Config {
         qp: o.qp.unwrap_or(512),
@@ -215,6 +233,8 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         aq: o.aq.unwrap_or(1.8),
         refs: o.refs.unwrap_or(d.refs),
         sb: o.sb,
+        buffer: !o.no_buffer,
+        pqmf: !o.no_pqmf,
         gop_auto: video && o.gop_auto,
         scenecut: video && !o.no_scenecut,
         rd: fast.is_some() && !effort.fast,
@@ -247,13 +267,14 @@ fn describe(c: &Config, name: &str) {
     );
 }
 
-const NAMES: [(&str, &[Cls]); 6] = [
+const NAMES: [(&str, &[Cls]); 7] = [
     ("partition", &[Cls::Split]),
     ("prediction", &[Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Inter, Cls::Blend, Cls::Mode2, Cls::Angle2]),
     ("motion", &[Cls::Mvd]),
     ("bands+pulses", &[Cls::Bands, Cls::K]),
     ("coefficients", &[Cls::Zero, Cls::Mag]),
     ("signs", &[Cls::Sign]),
+    ("tools", &[Cls::Tool, Cls::Lattice, Cls::Line]),
 ];
 
 fn breakdown(s: &[f64; CLASSES.len()]) {
@@ -296,7 +317,7 @@ fn enc(a: &[String]) -> R<()> {
         println!("GOP    : I every {} frames, group of {}{}, {} references, qp offsets I {:+} / B {:?}", if cfg.keyint > 0 { cfg.keyint.to_string() } else { "-".into() }, if cfg.gop_auto { "up to " } else { "" }, cfg.gop, cfg.refs, cfg.qp_off[0], &cfg.qp_off[1..]);
     }
     let mut out = BufWriter::new(File::create(output)?);
-    let hd = seq_header(w, h, fps, cfg.refs);
+    let hd = seq_header(w, h, fps, &cfg);
     out.write_all(&hd)?;
     let t0 = Instant::now();
     // 読み込みは別スレッド
@@ -461,7 +482,7 @@ fn enc_still(input: &str, output: &str, o: &Opt) -> R<()> {
         encode_still_target(&f, &cfg, t)
     } else {
         let c = encode_still(&f, &cfg);
-        let mut d = seq_header(rgb.w, rgb.h, (0, 1), 1);
+        let mut d = seq_header(rgb.w, rgb.h, (0, 1), &cfg);
         d.extend(&c.data);
         (d, c.rec.f.resized(rgb.w, rgb.h), c.qp, c.stat)
     };

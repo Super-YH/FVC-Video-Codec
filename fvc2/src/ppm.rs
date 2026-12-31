@@ -16,6 +16,8 @@ pub struct Ppm {
     ctx: HashMap<(u8, u64), Vec<(u16, u16)>>,
     /// エスケープの確率: 次数、異なる記号の数、総数の区分ごと (Q16 と観測数)
     esc: HashMap<(u8, u8, u8), (u16, u8)>,
+    /// 前の並びの最初の記号 (次の並びの文脈)
+    first: u16,
 }
 
 fn hash(h: &[u16], n: usize) -> u64 {
@@ -42,7 +44,7 @@ impl Ppm {
             let e = self.esc.entry((o as u8, d.min(7) as u8, (32 - sum.leading_zeros()) as u8)).or_insert(((65536 * d / (sum + d)) as u16, 0));
             let hit = live.iter().any(|c| c.0 == v) as u32;
             let hit = s.raw((65536 - e.0 as u32).clamp(1024, 64512), hit);
-            let k = (e.1 + 2).min(6) as i32;
+            let k = e.1.min(4) as i32 + 2;
             e.0 = (e.0 as i32 + (if hit != 0 { 0 } else { 65535 } - e.0 as i32) / k).clamp(256, 65280) as u16;
             e.1 = e.1.saturating_add(1);
             if hit != 0 {
@@ -86,12 +88,13 @@ impl Ppm {
 
     /// バイト列を送る。復号時は `b` を無視して、読んだ列を返す。None: 壊れた入力。
     pub fn code<S: Bits>(&mut self, s: &mut S, b: &[u8]) -> Option<Vec<u8>> {
-        let mut h = vec![END];
+        let mut h = vec![self.first, END];
         let mut o = vec![];
         loop {
             let v = b.get(o.len()).map_or(END, |&v| v as u16);
             let v = self.symbol(s, &h, v);
             if v == END {
+                self.first = o.first().map_or(END, |&v| v as u16);
                 return Some(o);
             }
             if o.len() >= MAX {
@@ -101,6 +104,29 @@ impl Ppm {
             h.push(v);
         }
     }
+}
+
+/// 付随情報: 規則性のある `b` は PPM で、係数の塊 `blob` はそのまま送る (長さは `b` の最後の 2 バイトに足す)。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Info {
+    pub b: Vec<u8>,
+    pub blob: Vec<u8>,
+}
+
+pub fn put_info(e: &mut Enc, i: &Info) {
+    let mut b = i.b.clone();
+    b.extend((i.blob.len() as u16).to_be_bytes());
+    put(e, &b);
+    for v in &i.blob {
+        (0..8).for_each(|k| { e.raw(32768, (v >> k & 1) as u32); });
+    }
+}
+
+pub fn get_info(d: &mut crate::entropy::Dec) -> Result<Info, String> {
+    let mut b = get(d)?;
+    let (Some(l), Some(h)) = (b.pop(), b.pop()) else { return Err("corrupt side information".into()) };
+    let blob = (0..(h as usize) << 8 | l as usize).map(|_| (0..8).fold(0, |a, k| a | (d.raw(32768, 0) as u8) << k)).collect();
+    Ok(Info { b, blob })
 }
 
 /// 付随情報を符号器の列の現在位置に置く。

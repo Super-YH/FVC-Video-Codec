@@ -1,5 +1,6 @@
 //! ブロック構文 (符号器・復号器共通): 分割、モード、動き、残差。
 use crate::entropy::{Bits, Cls};
+use crate::line::{self, Line};
 use crate::predict::{dir_class, MODE_INTER};
 use crate::residual::{self, ResCtx};
 use crate::transform;
@@ -316,6 +317,10 @@ pub struct Leaf {
     pub lap: u8,
     pub cmode: u8,
     pub tx: u8,
+    /// 残差の道具 (輝度)
+    pub tool: u8,
+    /// 予測に足す線画 (輝度)
+    pub lines: Vec<Line>,
     pub nb: [u8; 3],
     pub q: [Vec<i32>; 3],
 }
@@ -586,6 +591,8 @@ pub fn res_ctx(un: &Units, n: &Node, pl: usize, mode: u8, tx: u8, other: u8) -> 
         other,
         dir: tx,
         ktx: false,
+        tools: false,
+        tool: 0,
     }
 }
 
@@ -676,6 +683,11 @@ pub fn code_lap<S: Bits>(s: &mut S, un: &Units, n: &Node, src: &[Src; 2], blend:
     s.bit(Cls::Filt, &[k | sq << 2, k | ((blend > 0) as u32) << 2 | ((n.lw + n.lh - 6) as u32) << 3], (blend > 0) as u32, v as u32) as u8
 }
 
+/// 線画を使える大きさか。
+pub fn line_ok(n: &Node) -> bool {
+    n.lw <= 6 && n.lh <= 6
+}
+
 /// 葉の構文。復号時は `lf` を埋める。
 pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &mut Leaf) {
     (lf.src, lf.blend) = code_pred(s, un, n, fc.nref, lf.src, lf.blend);
@@ -683,6 +695,9 @@ pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &m
         lf.lap = code_lap(s, un, n, &lf.src, lf.blend, lf.lap);
     }
     let mode = lf.src[0].mode;
+    if fc.tools && line_ok(n) {
+        lf.lines = line::code(s, (n.lw + n.lh - 6) as u32, dir_class(mode) as u32, &lf.lines);
+    }
     let dec = s.is_dec();
     let (w, h) = (n.w(), n.h());
     let mut other = 0;
@@ -700,7 +715,11 @@ pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &m
         }
         let mut rc = res_ctx(un, n, pl, mode, if pl == 0 { lf.tx } else { 0 }, other);
         rc.ktx = pl == 0 && fc.ktx && transform::learned_ok(w, h);
-        let (nb, tx) = residual::code(s, w, h, &rc, &mut lf.q[pl]);
+        (rc.tools, rc.tool) = (pl == 0 && fc.tools, lf.tool);
+        let (nb, tx, tool) = residual::code(s, w, h, &rc, &mut lf.q[pl]);
+        if pl == 0 {
+            lf.tool = tool;
+        }
         lf.nb[pl] = nb as u8;
         if rc.ktx {
             lf.tx = tx;

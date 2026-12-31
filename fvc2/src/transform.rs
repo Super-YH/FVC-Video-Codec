@@ -83,6 +83,17 @@ pub fn forward_all(w: usize, h: usize, res: &[i32], out: &mut [Vec<f32>; 9]) {
     }
 }
 
+/// 番号 `tx` (方向走査か学習した基底) の順変換。
+pub fn forward_tx(tx: usize, w: usize, h: usize, res: &[i32], out: &mut Vec<f32>) {
+    if tx < LEARNED {
+        return forward(tx, w, h, res, out);
+    }
+    let src: Vec<f32> = res.iter().map(|&v| v as f32).collect();
+    let mut t = vec![];
+    columns(w, h, &src, &axis(h, (tx - LEARNED) / 3).f, &mut t);
+    rows(w, &t, &axis(w, (tx - LEARNED) % 3).f, out);
+}
+
 crate::predict::simd! {
 /// 縦方向の行列積
 pub fn columns(w: usize, h: usize, src: &[f32], m: &[f32], out: &mut Vec<f32>) {

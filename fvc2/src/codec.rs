@@ -7,10 +7,12 @@ use crate::frame::{Frame, Plane};
 use crate::model::*;
 use crate::predict::{self, RefPic};
 use crate::ppm;
+use crate::pqmf;
 use crate::prof::section;
 use crate::repaint;
 use crate::residual::QP_MAX;
 use crate::restore;
+use crate::store::{self, Store};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -64,13 +66,16 @@ pub struct Config {
     pub refs: usize,
     /// 動画の最上位ブロックの log2 (6..=8)。0: 画像の大きさで決める
     pub sb: usize,
+    /// 動画: ブロックバッファーと、PQMF の帯域画像による補正を使う
+    pub buffer: bool,
+    pub pqmf: bool,
     /// qp の差: I フレーム、B フレームの階層 1, 2, 3
     pub qp_off: [i32; 6],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 384, cqp_off: 32, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, gop_auto: false, scenecut: false, refs: 4, sb: 0, qp_off: [0; 6] }
+        Config { qp: 384, cqp_off: 32, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, gop_auto: false, scenecut: false, refs: 4, sb: 0, buffer: true, pqmf: true, qp_off: [0; 6] }
     }
 }
 
@@ -99,15 +104,15 @@ fn get_uv(d: &[u8], p: &mut usize) -> Result<usize, String> {
     Err("invalid number".into())
 }
 
-/// `refs`: 参照フレームの最大数 (静止画では送らない)。
-pub fn seq_header(w: usize, h: usize, fps: (u32, u32), refs: usize) -> Vec<u8> {
+/// 列の頭。静止画 (fps の分子が 0) では、参照フレームの最大数とブロックバッファーの有無を省く。
+pub fn seq_header(w: usize, h: usize, fps: (u32, u32), cfg: &Config) -> Vec<u8> {
     let mut o = MAGIC.to_vec();
     put_uv(&mut o, w);
     put_uv(&mut o, h);
     put_uv(&mut o, fps.0 as usize);
     put_uv(&mut o, fps.1 as usize);
     if fps.0 > 0 {
-        put_uv(&mut o, refs);
+        put_uv(&mut o, cfg.refs.clamp(1, 8) | (cfg.buffer as usize) << 4);
     }
     o
 }
@@ -123,6 +128,21 @@ pub struct RefFrame {
     pub half: [Vec<i16>; 3],
     pub mvs: Arc<Vec<(i16, i16)>>,
     pub mdist: i32,
+    /// ブロックバッファーのページか
+    pub buf: bool,
+}
+
+impl RefFrame {
+    /// フレーム poc からの時間の距離。バッファーは時間に関係しないので 0。
+    pub fn gap(&self, poc: i32) -> i32 {
+        if self.buf { 0 } else { poc - self.poc }
+    }
+
+    pub fn buffer(f: &Frame, half: bool) -> Self {
+        let r = RefPic::new(f);
+        let h = if half { predict::half_planes(&r.p[0]) } else { Default::default() };
+        RefFrame { poc: i32::MIN / 2, small: if half { fast::small(&f.p[0]) } else { Plane::default() }, half: h, r, f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: true }
+    }
 }
 
 /// 復元済みフレームの置き場。最後の数枚の I / P と、参照される B を持つ。
@@ -296,6 +316,11 @@ struct Task<'a> {
     /// 補間フィルターの辞書と、このフレームでの入れ替え
     bank: Arc<Bank>,
     upd: Vec<(u8, dict::Free)>,
+    /// ブロックバッファーの状態 (I / P は後で更新する) と、参照に加えたページ + 1、更新するページ、操作
+    store: Option<Arc<Store>>,
+    page: u8,
+    dst: u8,
+    ops: Vec<store::Op>,
 }
 
 /// 調べるフィルターの番号: 番号の符号量の小さい順に `n` 個と、新しく入れ替えたもの。
@@ -409,7 +434,7 @@ fn copy_rect(s: &Plane, x: usize, y: usize, d: &mut Plane) {
 fn link(un: &mut Units, poc: i32, refs: &[Arc<RefFrame>]) {
     un.warp = true;
     for (d, r) in un.dist.iter_mut().zip(refs) {
-        *d = poc - r.poc;
+        *d = r.gap(poc);
     }
     un.tm = refs.iter().take(2).filter(|r| r.mdist != 0).min_by_key(|r| (poc - r.poc).abs()).map(|r| (r.mvs.clone(), r.mdist));
     un.tw = r_width(refs);
@@ -421,7 +446,7 @@ fn r_width(refs: &[Arc<RefFrame>]) -> usize {
 }
 
 fn motion_field(un: &Units, poc: i32, refs: &[Arc<RefFrame>]) -> Vec<(i16, i16)> {
-    let d: Vec<i32> = refs.iter().map(|r| poc - r.poc).collect();
+    let d: Vec<i32> = refs.iter().map(|r| r.gap(poc)).collect();
     (0..un.h.div_ceil(2))
         .flat_map(|y| (0..un.w.div_ceil(2)).map(move |x| (x, y)))
         .map(|(x, y)| {
@@ -490,17 +515,27 @@ struct Header {
     len: usize,
 }
 
+/// `Side::dst` の印: I フレームでもバッファーを空にしない (場面の切り替わり)。
+const KEEP: u8 = 128;
+
 /// 付随情報: 最初のバイトが中身の種類。
 #[derive(Default)]
 struct Side {
     taps: restore::Taps,
     /// 補間フィルターの入れ替え
     upd: Vec<(u8, dict::Free)>,
+    /// PQMF の重み
+    gains: Option<pqmf::Gains>,
+    /// 参照に加えるバッファーのページ + 1 (0: 使わない) と、更新するページ
+    page: u8,
+    dst: u8,
+    ops: Vec<store::Op>,
 }
 
 impl Side {
-    fn write(&self) -> Vec<u8> {
-        let mut o = vec![0];
+    /// `b`: PPM で送る項目 (動画ではフレームの頭も含む)
+    fn write(&self, mut b: Vec<u8>) -> ppm::Info {
+        let (mut o, mut t) = (vec![0], vec![]);
         if self.taps.iter().any(|t| t.is_some()) {
             o[0] |= 1;
             o.extend(restore::write(&self.taps));
@@ -509,13 +544,29 @@ impl Side {
             o[0] |= 2;
             o.extend(dict::write(&self.upd));
         }
-        o
+        if let Some(g) = &self.gains {
+            o[0] |= 4;
+            pqmf::write(g, &mut t);
+        }
+        if self.page | self.dst > 0 {
+            o[0] |= 8;
+            t.extend([self.page, self.dst]);
+        }
+        if !self.ops.is_empty() {
+            o[0] |= 16;
+            store::write(&self.ops, &mut t);
+        }
+        b.push(o.remove(0));
+        b.extend(t);
+        ppm::Info { b, blob: o }
     }
 
-    fn read(b: &[u8]) -> Result<Side, String> {
+    /// `skip`: フレームの頭のバイト数
+    fn read(i: &ppm::Info, skip: usize) -> Result<Side, String> {
         let mut s = Side::default();
-        let k = *b.first().ok_or("truncated side information")?;
-        let mut p = 1;
+        let k = *i.b.get(skip).ok_or("truncated side information")?;
+        let b = &i.blob;
+        let mut p = 0;
         if k & 1 != 0 {
             let (v, n) = restore::read(&b[p..])?;
             (s.taps, p) = (v, p + n);
@@ -525,6 +576,18 @@ impl Side {
             (s.upd, p) = (v, p + n);
         }
         let _ = p;
+        const E: &str = "truncated side information";
+        let mut p = skip + 1;
+        if k & 4 != 0 {
+            s.gains = Some(pqmf::read(&i.b, &mut p).ok_or(E)?);
+        }
+        if k & 8 != 0 {
+            (s.page, s.dst) = (*i.b.get(p).ok_or(E)?, *i.b.get(p + 1).ok_or(E)?);
+            p += 2;
+        }
+        if k & 16 != 0 {
+            s.ops = store::read(&i.b, &mut p).ok_or(E)?;
+        }
         Ok(s)
     }
 }
@@ -550,7 +613,7 @@ fn parse_header(b: &[u8]) -> Result<Header, String> {
     let filt = (t >> 3 & 3) as u8;
     let video = t & 128 != 0;
     let sb = if video { SB_VIDEO + (v >> 14 & 3).min(2) as usize } else { SB };
-    Ok(Header { ty, dirtx: t & 4 != 0 && !video, filt, refd: t & 32 != 0, sb, dpoc, qp, cqp, color: v >> 11 & 1 != 0, repaint: v >> 12 & 1 != 0, tools: v >> 13 & 1 != 0, video, side: v >> 14 & 1 != 0, len })
+    Ok(Header { ty, dirtx: t & 4 != 0 && !video, filt, refd: t & 32 != 0, sb, dpoc, qp, cqp, color: v >> 11 & 1 != 0, repaint: v >> 12 & 1 != 0, tools: v >> 13 & 1 != 0, video, side: v >> 14 & 1 != 0 && !video, len })
 }
 
 pub struct Coded {
@@ -579,10 +642,11 @@ struct Ready {
     trees: Vec<Tree>,
     fc: FrameCtx,
     refs: Vec<Arc<RefFrame>>,
-    side: Vec<u8>,
+    side: ppm::Info,
     sb: usize,
     /// このフレームから学習した補間フィルター
     learned: Vec<dict::Free>,
+    store: Option<Arc<Store>>,
 }
 
 /// 解析を待つ GOP (最後が I / P)。
@@ -627,6 +691,9 @@ pub struct Encoder {
     /// 直前の入力の縮小画像と、今の GOP で積もった動きの誤差
     prev_small: Option<Plane>,
     moved: f32,
+    /// ブロックバッファーと、今の場面のページ
+    store: Option<Arc<Store>>,
+    page: u8,
 }
 
 /// 事前学習だけの固定モデル (高速経路の符号量の見積もり)。
@@ -639,7 +706,7 @@ impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
         // 最速の経路は、色差の刻みをブロックごとに変えない
         let cfg = Config { color: cfg.color && (cfg.fast.is_none() || cfg.rd), ..cfg };
-        Encoder { w, h, dpb: Dpb::new(cfg.refs), cuts: vec![], prev_small: None, moved: 0.0, cfg, n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, bank: Bank::fixed(), learned: vec![], slot: dict::FIXED as u8, gjob: None, out: vec![], record: false }
+        Encoder { w, h, dpb: Dpb::new(cfg.refs), cuts: vec![], prev_small: None, moved: 0.0, store: None, page: 0, cfg, n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, bank: Bank::fixed(), learned: vec![], slot: dict::FIXED as u8, gjob: None, out: vec![], record: false }
     }
 
     fn finish_job(&mut self) {
@@ -811,7 +878,7 @@ impl Encoder {
                 let start = if r.ty == FrameType::I { None } else { model.take() };
                 let mut e = Enc::new(start.unwrap_or_else(Model::pretrained_video));
                 e.trace = record.then(Trace::default);
-                ppm::put(&mut e, &r.side);
+                ppm::put_info(&mut e, &r.side);
                 let (w, h) = (r.rec.f.p[0].w, r.rec.f.p[0].h);
                 let mut un = Units::new(w, h);
                 if r.fc.ktx {
@@ -864,13 +931,44 @@ impl Encoder {
             .collect();
         for ((&(f, base, depth, refd), cl), dq) in set.iter().zip(&clean).zip(dqs) {
             let (poc, org) = (f.0, &f.1);
-            let intra = depth == 0 && self.is_intra(poc);
-            let refs = if intra { vec![] } else { self.dpb.refs(poc, true) };
-            if !intra && is_copy(org, &refs[0].f, cfg.qp) {
+            let mut intra = depth == 0 && self.is_intra(poc);
+            let cut = depth == 0 && self.cuts.contains(&poc);
+            let mut ops = vec![];
+            let sm = fast::small(&org.p[0]);
+            if cfg.buffer && self.store.is_none() {
+                self.store = Some(Arc::new(Store::new(org.p[0].w, org.p[0].h)));
+            }
+            if intra && !cut {
+                // 決まった間隔の I フレームでは、途中から再生できるようにバッファーも空にする
+                self.store = cfg.buffer.then(|| Arc::new(Store::new(org.p[0].w, org.p[0].h)));
+                self.page = 0;
+            }
+            if let (Some(s), true) = (&self.store, cut) {
+                // 前に出た場面に戻ったなら、そのページを参照する P フレームにする。そうでなければ次のページへ移る
+                let hit = (0..s.len() as u8).filter_map(|k| Some((k, buffer_error(&sm, &s.reference(k as usize, true)?.small)))).min_by(|a, b| a.1.total_cmp(&b.1));
+                match hit {
+                    Some((k, e)) if e < 0.5 => (intra, self.page) = (false, k),
+                    _ => {
+                        self.page = (0..s.len() as u8).find(|&k| s.page(k as usize).is_none()).unwrap_or((self.page + 1) % s.len() as u8);
+                        if s.page(self.page as usize).is_some() {
+                            ops.push(s.clear(self.page as usize));
+                        }
+                    }
+                }
+            }
+            let mut refs = if intra { vec![] } else { self.dpb.refs(poc, true) };
+            let mut page = 0;
+            if let (Some(s), false) = (&self.store, intra) {
+                if let Some(b) = s.reference(self.page as usize, true).filter(|b| cut || buffer_helps(&sm, &b.small, &refs)) {
+                    refs.push(b);
+                    page = self.page + 1;
+                }
+            }
+            if !intra && page == 0 && is_copy(org, &refs[0].f, cfg.qp) {
                 let head = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..cfg.clone() }, 0, refd, poc - base);
                 let s = &refs[0];
-                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0 });
-                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false, tools: false }, refs: vec![], side: vec![], sb: SB_VIDEO, learned: vec![] }));
+                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false });
+                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false, tools: false }, refs: vec![], side: Default::default(), sb: SB_VIDEO, learned: vec![], store: None }));
                 continue;
             }
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
@@ -889,7 +987,9 @@ impl Encoder {
                 }
                 self.bank = self.bank.updated(&upd);
             }
-            tasks.push(Task { bank: self.bank.clone(), upd, org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, QP_MAX), refs, fz, dqs: dq.clone() });
+            let sm = if cl.is_some() { fast::small(&org.p[0]) } else { sm };
+            let store = self.store.clone();
+            tasks.push(Task { bank: self.bank.clone(), upd, store, page, dst: if depth > 0 { 0 } else if intra && cut { self.page | KEEP } else { self.page }, ops, org, small: sm, poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, QP_MAX), refs, fz, dqs: dq.clone() });
             copies.push(None);
         }
         let mut done = vec![];
@@ -905,6 +1005,9 @@ impl Encoder {
         }
         let mut done = done.into_iter();
         let mut o: Vec<Ready> = copies.into_iter().map(|c| c.unwrap_or_else(|| done.next().unwrap())).collect();
+        if let Some(s) = o.iter_mut().find_map(|r| r.store.take()) {
+            self.store = Some(s);
+        }
         if let Some(r) = o.iter_mut().find(|r| !r.learned.is_empty()) {
             self.learned = std::mem::take(&mut r.learned);
         }
@@ -936,7 +1039,7 @@ impl Encoder {
             put_uv(&mut data, h.len());
             data.extend(h);
             let s = &refs[0];
-            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0 });
+            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false });
             if refd {
                 self.dpb.push(rec.clone(), depth == 0);
             }
@@ -1007,10 +1110,10 @@ impl Encoder {
         let k = head.len() - 2; // qp の上位バイト
         head[k] |= (paint as u8) << 4;
         // 付随情報があるときだけ送る
-        let side = if taps.iter().any(|t| t.is_some()) { Side { taps, ..Side::default() }.write() } else { vec![] };
-        head[k] |= (!side.is_empty() as u8) << 6;
+        let side = taps.iter().any(|t| t.is_some()).then(|| Side { taps, ..Side::default() }.write(vec![]));
+        head[k] |= (side.is_some() as u8) << 6;
         let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
-        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist });
+        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist, buf: false });
         if refd {
             self.dpb.push(rec.clone(), depth == 0);
         }
@@ -1033,8 +1136,8 @@ impl Encoder {
             });
             let stat = e.stat;
             let mut e = e;
-            if !side.is_empty() {
-                e.prepend(&side);
+            if let Some(s) = &side {
+                e.prepend(s);
             }
             let trace = e.trace.take();
             let (b, m) = e.finish_with_model();
@@ -1051,7 +1154,11 @@ impl Encoder {
 fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let cqp = chroma_qp(t.qp, cfg);
     let (mut rec, filt, taps) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
+    let st = crate::residual::step(t.qp);
+    let gains = if cfg.pqmf { pqmf::fit(&mut rec.p[0], &t.org.p[0], t.refs.first().map(|r| &r.f.p[0]), st, lambda(cfg, t.qp)) } else { None };
     let paint = repainted(&mut rec, t.org, t.qp, cqp, cfg);
+    let anchor = t.ty != FrameType::B;
+    let store = t.store.filter(|_| anchor).map(|s| Arc::new(s.update(&rec, t.refs.first().map(|r| &r.f), (t.dst & !KEEP) as usize, st, &t.ops)));
     let nref = t.refs.len();
     let (mvs, mdist) = if nref > 0 { (Arc::new(motion_field(&d.un, t.poc, &t.refs)), t.poc - t.refs[0].poc) } else { (Arc::default(), 0) };
     let mut head = frame_header(t.ty, t.qp, &Config { dirtx: false, ..cfg.clone() }, filt, t.refd, t.poc - t.base);
@@ -1059,7 +1166,16 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let sb = sb_size(cfg, d.un.w * 8, d.un.h * 8);
     let k = head.len() - 2; // qp の上位バイト
     head[k] |= (paint as u8) << 4 | ((sb - SB_VIDEO) as u8) << 6;
-    let side = Side { taps, upd: t.upd }.write();
+    // 動画では 1 バイト目だけを直接置き、残りは PPM で送る。表示順の差は必ず入れる
+    if head[0] & 64 == 0 {
+        head[0] |= 64;
+        head.insert(1, 129);
+    }
+    let mut b = vec![head[1], head[0]];
+    b.extend(&head[2..]);
+    head.truncate(1);
+    head[0] &= 128 | 3;
+    let side = Side { taps, upd: t.upd, gains, page: t.page, dst: t.dst, ops: t.ops }.write(b);
     let mut learned = vec![];
     if t.ty == FrameType::P && cfg.effort.filt > 0 {
         let y: Vec<&predict::RefPlane> = t.refs.iter().map(|r| &r.r.p[0]).collect();
@@ -1067,7 +1183,30 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     }
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
-    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned }
+    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist, buf: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store }
+}
+
+/// 縮小画像での、バッファーのページとの差 (画像のばらつきに対する比)。
+fn buffer_error(a: &Plane, b: &Plane) -> f32 {
+    let avg = a.v.iter().map(|&v| v as i64).sum::<i64>() / a.v.len() as i64;
+    let s: i64 = a.v.iter().zip(&b.v).map(|(a, b)| (a - b).abs() as i64).sum();
+    let v: i64 = a.v.iter().map(|&a| (a as i64 - avg).abs()).sum();
+    s as f32 / (v + a.v.len() as i64) as f32
+}
+
+/// 同じ位置のバッファーの方が、どの参照フレームよりはっきり近いブロックが十分にあるか。
+fn buffer_helps(a: &Plane, b: &Plane, refs: &[Arc<RefFrame>]) -> bool {
+    let (bw, bh) = (a.w / 8, a.h / 8);
+    let err = |p: &Plane, x: usize, y: usize| -> i32 { (0..8).map(|j| a.v[(y * 8 + j) * a.w + x * 8..][..8].iter().zip(&p.v[(y * 8 + j) * p.w + x * 8..][..8]).map(|(a, b)| (a - b).abs() as i32).sum::<i32>()).sum() };
+    let mut n = 0;
+    for y in 0..bh {
+        for x in 0..bw {
+            let e = refs.iter().filter(|r| !r.small.v.is_empty()).map(|r| err(&r.small, x, y)).min().unwrap_or(0);
+            // 1 画素あたり 12 (10 ビット) 以上の差があり、バッファーで半分以下になる所
+            n += (e > 64 * 12 && err(b, x, y) * 2 < e) as usize;
+        }
+    }
+    n * 200 > bw * bh
 }
 
 /// 平らな所の塗り直し。誤差が目立って増えるフレームでは使わない。
@@ -1167,6 +1306,8 @@ pub struct Decoder<'a> {
     wait: BTreeMap<i32, Arc<RefFrame>>,
     shown: i32,
     bank: Arc<Bank>,
+    store: Option<Arc<Store>>,
+    buffered: bool,
     /// 復号したフレームの記録 (符号化順)
     pub log: Vec<FrameInfo>,
 }
@@ -1183,7 +1324,7 @@ impl<'a> Decoder<'a> {
         if w == 0 || h == 0 || w > 65535 || h > 65535 || w * h > 1 << 28 {
             return Err("invalid picture size".into());
         }
-        Ok(Decoder { d, p, w, h, fps, dpb: Dpb::new(refs), model: None, last: -1, wait: BTreeMap::new(), shown: -1, bank: Bank::fixed(), log: vec![] })
+        Ok(Decoder { d, p, w, h, fps, dpb: Dpb::new(refs & 15), model: None, last: -1, wait: BTreeMap::new(), shown: -1, bank: Bank::fixed(), store: None, buffered: refs & 16 != 0, log: vec![] })
     }
 
     fn unit(&self, p: &mut usize) -> Result<&'a [u8], String> {
@@ -1226,7 +1367,28 @@ impl<'a> Decoder<'a> {
         let mut p = self.p;
         let b = self.unit(&mut p)?;
         self.p = p;
-        let hd = parse_header(b)?;
+        let mut start = 1;
+        let mut info = None;
+        // 動画: フレームの頭も rANS の列の中にある
+        let ty = b.first().ok_or("truncated data")? & 3;
+        let hd = if b[0] & 128 != 0 && ty != FrameType::Copy as u8 {
+            let m = if ty == FrameType::I as u8 { None } else { self.model.take() };
+            let mut s = Dec::new(m.unwrap_or_else(Model::pretrained_video), &b[1..]);
+            let i = ppm::get_info(&mut s)?;
+            if i.b.len() < 5 {
+                return Err("corrupt frame header".into());
+            }
+            let hd = parse_header(&[&[i.b[1], i.b[0]], &i.b[2..5]].concat())?;
+            if hd.ty as u8 != ty || !hd.video {
+                return Err("corrupt frame header".into());
+            }
+            info = Some((s, i));
+            hd
+        } else {
+            let hd = parse_header(b)?;
+            start = hd.len;
+            hd
+        };
         // 正の差は I / P (直前の I / P から)、負の差は B
         let anchor = hd.dpoc > 0;
         let poc = self.last + hd.dpoc;
@@ -1234,23 +1396,32 @@ impl<'a> Decoder<'a> {
         if poc < 0 || (hd.ty == FrameType::B && anchor) {
             return Err("corrupt display order".into());
         }
-        let refs = if intra { vec![] } else { self.dpb.refs(poc, hd.video) };
+        let mut refs = if intra { vec![] } else { self.dpb.refs(poc, hd.video) };
         if refs.is_empty() && !intra {
             return Err("missing reference frame".into());
         }
         let mut filters = 0;
         let rf = if hd.ty == FrameType::Copy {
-            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), mdist: 0 }
+            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), mdist: 0, buf: false }
         } else {
             let (w, h) = (pad8(self.w), pad8(self.h));
+            let (mut s, side) = match info {
+                Some((s, i)) => (s, Side::read(&i, 5)?),
+                None => {
+                    let m = if intra { None } else { self.model.take() };
+                    let mut s = Dec::new(m.unwrap_or_else(Model::pretrained), &b[start..]);
+                    let side = if hd.side { Side::read(&ppm::get_info(&mut s)?, 0)? } else { Side::default() };
+                    (s, side)
+                }
+            };
+            if side.page > 0 {
+                let r = self.store.as_ref().and_then(|s| s.reference(side.page as usize - 1, false));
+                refs.push(r.filter(|_| !intra).ok_or("missing buffer page")?);
+            }
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             pic.fc.ktx = hd.video;
             pic.fc.tools = hd.tools;
             pic.color = hd.color;
-            let m = if intra { None } else { self.model.take() };
-            let prior = if hd.video { Model::pretrained_video } else { Model::pretrained };
-            let mut s = Dec::new(m.unwrap_or_else(prior), &b[hd.len..]);
-            let side = if hd.video || hd.side { Side::read(&ppm::get(&mut s)?)? } else { Side::default() };
             filters = side.upd.len();
             if hd.video {
                 link(&mut pic.un, poc, &refs);
@@ -1265,10 +1436,22 @@ impl<'a> Decoder<'a> {
             self.model = Some(s.m);
             let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp, &side.taps).ok_or("unsupported filter")?;
             let mut f = f;
+            let st = crate::residual::step(hd.qp);
+            let prev = refs.first().filter(|r| !r.buf);
+            if let Some(g) = &side.gains {
+                pqmf::apply(&mut f.p[0], prev.map(|r| &r.f.p[0]), st, g);
+            }
             if hd.repaint {
                 repaint::apply(&mut f, hd.qp, hd.cqp);
             }
-            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist }
+            if hd.video && anchor && self.buffered {
+                let s = match self.store.take().filter(|_| !intra || side.dst & KEEP != 0) {
+                    Some(s) => s,
+                    None => Arc::new(Store::new(w, h)),
+                };
+                self.store = Some(Arc::new(s.update(&f, prev.map(|r| &r.f), (side.dst & !KEEP) as usize, st, &side.ops)));
+            }
+            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist, buf: false }
         };
         self.log.push(FrameInfo { ty: hd.ty, poc, qp: hd.qp, filter: hd.filt, refd: hd.refd, bytes: b.len(), filters, sb: if hd.ty == FrameType::Copy { 0 } else { 1 << hd.sb } });
         let rf = Arc::new(rf);
@@ -1299,7 +1482,7 @@ pub type Still = (Vec<u8>, Frame, i32, [f64; CLASSES.len()]);
 pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
     let (w, h) = (f.p[0].w, f.p[0].h);
     let run = |qp: i32, cfg: &Config| {
-        let mut o = seq_header(w, h, (0, 1), 1);
+        let mut o = seq_header(w, h, (0, 1), cfg);
         let c = encode_still(f, &Config { qp, ..cfg.clone() });
         o.extend(c.data);
         (o, c.rec.f.resized(w, h), qp, c.stat)

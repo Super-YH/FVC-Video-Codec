@@ -727,7 +727,7 @@ impl Ctx<'_> {
         }
         transform::forward(0, w, h, &t.res, &mut t.c);
         if self.c.rdoq {
-            let rc = ResCtx { chroma: pl > 0, nl: 15, na: 15, cls: 4, other: 0, dir: 0, ktx: false };
+            let rc = ResCtx { chroma: pl > 0, nl: 15, na: 15, cls: 4, other: 0, dir: 0, ktx: false, tools: false, tool: 0 };
             let q = quantize(self.fz, w, h, &rc, &t.c, self.st[pl], self.lam * 0.8);
             if q.nb == 0 {
                 return (q.q, false);
@@ -933,7 +933,7 @@ impl State {
 pub fn prepare<'a>(org: &'a Frame, sm: &Plane, poc: i32, refs: &'a [Arc<RefFrame>], qp: i32, cqp: i32, lambda: f32, c: FastCfg, fz: &'a Frozen) -> Ctx<'a> {
     let (w, h) = (org.p[0].w, org.p[0].h);
     let refs = if c.ref2 { refs } else { &refs[..1] };
-    let dist: [i32; 2] = std::array::from_fn(|i| refs.get(i).map_or(1, |r| poc - r.poc));
+    let dist: [i32; 2] = std::array::from_fn(|i| refs.get(i).map_or(1, |r| r.gap(poc)));
     let cm: [_; 2] = std::array::from_fn(|i| refs.get(i).map_or((1, vec![]), |r| coarse(sm, &r.small)));
     // 参照フレーム自身の動き場を、今のフレームからの距離に伸縮して初期値にする
     let pmv: [Vec<(i16, i16)>; 2] = std::array::from_fn(|i| {
@@ -1240,7 +1240,7 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
             .map(|(p, f)| {
                 s.spawn(move || {
                     let r = predict::RefPic::new(f);
-                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), mdist: 0 })
+                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: false })
                 })
             })
             .collect();
@@ -1470,7 +1470,7 @@ pub fn importance(f: &[(Plane, Plane)], strength: f32) -> Vec<(usize, Vec<i8>)> 
                 })
                 .collect();
             let mean = r.iter().sum::<f32>() / r.len() as f32;
-            (dw, r.iter().map(|v| (-(v - mean) * strength / DQ_STEP as f32).round().clamp(-DQ_MAX as f32, DQ_MAX as f32) as i8).collect())
+            (dw, r.iter().map(|v| (-(v - mean) * strength * 8.0 / DQ_STEP as f32).round().clamp(-DQ_MAX as f32, DQ_MAX as f32) as i8).collect())
         })
         .collect()
 }

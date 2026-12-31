@@ -21,9 +21,9 @@ fn picture(w: usize, h: usize, t: usize) -> Frame {
 /// 戻り値は表示順の復元画像と種類。
 fn stream(fr: &[Frame], cfg: Config) -> (Vec<u8>, Vec<Frame>, Vec<FrameType>) {
     let (w, h) = (fr[0].p[0].w, fr[0].p[0].h);
-    let refs = cfg.refs;
+    let hc = cfg.clone();
     let mut e = Encoder::new(w, h, cfg);
-    let mut o = seq_header(w, h, (30, 1), refs);
+    let mut o = seq_header(w, h, (30, 1), &hc);
     let mut v: Vec<Coded> = fr.iter().flat_map(|f| e.push(f)).collect();
     v.extend(e.flush());
     v.iter().for_each(|c| o.extend(&c.data));
@@ -41,7 +41,7 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 15 }][k];
     Config { qp, effort, ..Config::default() }
 }
 
@@ -78,7 +78,7 @@ fn realtime_path_matches_encoder() {
             let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, keep: rd as u8 * 2, rdoq: k > 1, satd: k > 0 });
             let effort = match rd {
                 0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 },
-                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd, far: rd > 1, filt: rd * 4, tools: 0 },
+                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd, far: rd > 1, filt: rd * 4, tools: 15 },
             };
             let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-40, 32, 56, 72, 80, 88], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);
@@ -168,7 +168,7 @@ fn turning_plane_matches_encoder() {
     let fr: Vec<Frame> = (0..10).map(view).collect();
     let fast = Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
     let run = |warp| {
-        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp, far: true, filt: 12, tools: 0 };
+        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp, far: true, filt: 12, tools: 15 };
         let c = Config { qp: 384, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-40, 32, 56, 72, 80, 88], ..Config::default() };
         let (d, r, _) = stream(&fr, c);
         assert!(decode(&d).unwrap() == r, "warp {warp}");
@@ -214,4 +214,49 @@ fn filter_dictionary_matches_encoder() {
     let (a, b) = (run(0), run(12));
     assert!(a.1 == 0 && b.1 > 0, "filters sent: {} {}", a.1, b.1);
     assert!(b.0 < a.0, "{} >= {}", b.0, a.0);
+}
+
+/// 2 つの場面を行き来し、前を物が横切る動画。
+fn scenes(w: usize, h: usize, t: usize) -> Frame {
+    let b = (t / 9) % 2 == 1;
+    let mut d = vec![];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let ox = (t as i32 * 11) % (w as i32 + 60) - 60;
+            let k = if b { ((x / 9) * 31 + (y / 13) * 57) % 200 } else { ((x * 3 + y * 5) / 7 * 23 + (y / 21) * 90) % 220 };
+            let v = if x >= ox && x < ox + 50 && y > 30 && y < 100 { 255 - (y % 16) * 5 } else { k + (x * 7 + y * 3) % 5 };
+            d.extend([v, (v + 40) / 2, 200 - v / 2].map(|v| v.clamp(0, 255) as u8));
+        }
+    }
+    rgb_to_frame(&Rgb { w, h, d })
+}
+
+/// 可変の最上位ブロック・参照・GOP、ブロックバッファー、PQMF、道具をすべて使っても、復号結果は符号器と一致する。
+#[test]
+fn all_tools_match_encoder() {
+    use fvc2::fast::FastCfg;
+    let fr: Vec<Frame> = (0..40).map(|t| scenes(328, 200, t)).collect();
+    let fast = Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
+    let effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp: 1, far: true, filt: 4, tools: 15 };
+    let base = Config { qp: 512, effort, fast, rd: true, filter: 3, aq: 1.8, scenecut: true, qp_off: [-40, 24, 48, 72, 88, 96], ..Config::default() };
+    std::thread::scope(|s| {
+        for (qp, sb, refs, gop, gop_auto, keyint) in [(200, 6, 4, 8, false, 0), (512, 7, 7, 32, true, 0), (640, 8, 2, 13, false, 25), (900, 8, 1, 5, false, 0)] {
+            let c = Config { qp, sb, refs, gop, gop_auto, keyint, ..base.clone() };
+            let fr = &fr;
+            s.spawn(move || {
+                let (d, r, t) = stream(fr, c);
+                let o = decode(&d).unwrap();
+                for (i, (a, b)) in o.iter().zip(&r).enumerate() {
+                    assert!(a == b, "qp {qp} sb {sb} refs {refs} gop {gop}: frame {i} ({:?}) differs", t[i]);
+                }
+                assert_eq!(o.len(), r.len());
+                // 場面の切り替わりで GOP が区切られている
+                assert!(t[9] != FrameType::B, "{t:?}");
+            });
+        }
+    });
+    // 前の場面に戻ったとき、バッファーで符号量が減る
+    let size = |buffer| stream(&fr, Config { buffer, gop: 8, ..base.clone() }).0.len();
+    let (a, b) = (size(false), size(true));
+    assert!(b < a, "{b} >= {a}");
 }

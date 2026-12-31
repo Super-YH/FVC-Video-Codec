@@ -319,9 +319,9 @@ impl Enc {
         Enc { m, syms: vec![], stat: [0.0; CLASSES.len()], trace: None }
     }
     /// 付随情報を列の先頭に置く (解析の後で決まる静止画の経路用)。
-    pub fn prepend(&mut self, b: &[u8]) {
+    pub fn prepend(&mut self, b: &crate::ppm::Info) {
         let v = std::mem::take(&mut self.syms);
-        crate::ppm::put(self, b);
+        crate::ppm::put_info(self, b);
         self.syms.extend(v);
     }
     pub fn finish(self) -> Vec<u8> {

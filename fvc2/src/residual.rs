@@ -1,6 +1,7 @@
 //! 残差: 係数をバンドに分け、各バンドをピラミッド格子 (PVQ: L1 ノルム K の整数ベクトル) として符号化する。
 //! バンドごとに K を先に送り、K 個のパルスの置き場所を文脈混合で送る。利得は K × 量子化幅で決まる。
 use crate::entropy::{Bits, Cls, Cost, Frozen};
+use crate::tools;
 use crate::transform::{CQ, KEEP, LEARNED};
 use std::sync::OnceLock;
 
@@ -62,6 +63,9 @@ pub struct ResCtx {
     pub dir: u8,
     /// 学習した基底を選べるブロックか (有効な係数があるときだけ種類を送る)
     pub ktx: bool,
+    /// 残差の道具 (`tools`) を使えるブロックか、と使う道具の番号
+    pub tools: bool,
+    pub tool: u8,
 }
 
 #[inline]
@@ -83,8 +87,8 @@ fn qb(n: usize) -> u32 {
 }
 
 /// 残差の構文。`q` は係数の位置の順 (kw*kh)。復号時は 0 で初期化して渡す。戻り値は有効バンド数。
-/// 有効バンド数と変換の種類を返す。
-pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) -> (usize, u8) {
+/// 有効バンド数、変換の種類、道具の番号を返す。
+pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) -> (usize, u8, u8) {
     let mut nb = 0;
     if !s.is_dec() {
         let last = scan(w, h).pos.iter().rposition(|&p| q[p as usize] != 0);
@@ -94,12 +98,12 @@ pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) 
 }
 
 /// 走査順で最後の 0 でない係数の番号 -> 有効バンド数
-fn bands(last: usize) -> usize {
+pub fn bands(last: usize) -> usize {
     ENDS.iter().position(|&e| e > last).unwrap() + 1
 }
 
 /// `code` の、有効バンド数 `nb` を呼び出し側が知っている形 (復号時は無視する)。
-fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], nb: usize) -> (usize, u8) {
+fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], nb: usize) -> (usize, u8, u8) {
     let sc = scan(w, h);
     let (lw, lh) = (lg(w), lg(h));
     let sz = ((lw + lh) / 2 - 2).min(6) as u32; // 0..6
@@ -138,6 +142,14 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
                 cd = if k > 2 && k % 3 > 0 { 6 } else { 5 };
                 dir = 1 + (k / 3 > 0) as u32 + 2 * (k % 3 > 0) as u32;
             }
+        }
+    }
+    let mut tool = 0;
+    if rc.tools && nb > 0 {
+        tool = tools::code_tool(s, sz, cd, nb as u32, tx == 0, rc.tool);
+        if tool == tools::E8 {
+            tools::code_e8(s, w, h, nb, q);
+            return (nb, tx, tool);
         }
     }
     let kw = sc.kw as i32;
@@ -240,7 +252,7 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
             i += 1;
         }
     }
-    (nb, tx)
+    (nb, tx, tool)
 }
 
 /// 変換の種類: DCT かどうか、違えば縦横の組。
@@ -428,7 +440,7 @@ pub fn quantize_quick(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st
         }
         let mut bb = 0.0; // バンド数の符号の累計
         let mut acc = 0.0; // バンドの中身の累計
-        while k < log.len() && log[k].0 as usize == Cls::Tx as usize {
+        while k < log.len() && matches!(log[k].0, Cls::Tx | Cls::Tool) {
             acc += log[k].1;
             k += 1;
         }
