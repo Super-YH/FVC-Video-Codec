@@ -18,6 +18,12 @@ pub struct Pic<'a> {
     pub fc: FrameCtx,
     /// ブロックごとの qp の差 (`DQ_STEP` 単位)
     pub dq: i32,
+    /// 平らなブロックの色差を細かく量子化する (`color_offset`)
+    pub color: bool,
+    /// 今のブロックの色差の qp を下げる量
+    pub cflat: i32,
+    /// 補間フィルターの辞書
+    pub bank: std::sync::Arc<crate::dict::Bank>,
     /// この画像が全体の一部を切り出したものである場合の、左上の位置 (輝度の画素)
     pub ox: usize,
     pub oy: usize,
@@ -26,10 +32,15 @@ pub struct Pic<'a> {
 impl<'a> Pic<'a> {
     pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a RefPic>, dirtx: bool) -> Self {
         let nref = refr.len();
-        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false }, ox: 0, oy: 0, dq: 0 }
+        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false }, ox: 0, oy: 0, dq: 0, color: false, cflat: 0, bank: crate::dict::Bank::fixed() }
     }
     pub fn step(&self, pl: usize) -> i32 {
-        step((if pl == 0 { self.qp } else { self.cqp }) + self.dq * DQ_STEP)
+        step((if pl == 0 { self.qp } else { self.cqp - self.cflat }) + self.dq * DQ_STEP)
+    }
+
+    /// 平らなブロックでの色差の歪みの重み (刻みの二乗に反比例)。
+    fn color_weight(&self) -> f32 {
+        (self.cflat as f32 / 4.0).exp2()
     }
 
     fn border(&self, pl: usize, n: &Node) -> predict::Border {
@@ -83,6 +94,9 @@ impl<'a> Pic<'a> {
                 let (cx, cy) = (n.x + self.ox + n.w() / 2, n.y + self.oy + n.h() / 2);
                 predict::warp(&r.p[pl], (n.x + self.ox) >> c, (n.y + self.oy) >> c, w, h, cx as i32, cy as i32, (s.mv.0 as i32, s.mv.1 as i32), &s.wp, pl > 0, out);
                 return;
+            }
+            if s.ft > 0 && pl == 0 {
+                return predict::motion_dict(&r.p[0], n.x + self.ox, n.y + self.oy, w, h, (s.mv.0 as i32, s.mv.1 as i32), &self.bank.sets[s.ft as usize], out);
             }
             predict::motion(&r.p[pl], (n.x + self.ox) >> c, (n.y + self.oy) >> c, w, h, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out);
         } else {
@@ -153,6 +167,8 @@ impl<'a> Pic<'a> {
         let c = (pl > 0) as usize;
         let m = |s: Src, out: &mut Vec<i32>| if s.warped() {
             predict::warp(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, ce.0 + self.ox as i32, ce.1 + self.oy as i32, (s.mv.0 as i32, s.mv.1 as i32), &s.wp, pl > 0, out)
+        } else if s.ft > 0 && pl == 0 {
+            predict::motion_dict(&self.refr[s.rf as usize].p[0], r.0 + self.ox, r.1 + self.oy, r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), &self.bank.sets[s.ft as usize], out)
         } else {
             predict::motion(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out)
         };
@@ -182,6 +198,9 @@ impl<'a> Pic<'a> {
                 o[i] = (pred[j * w + i] + r).clamp(0, MAXV) as i16;
             }
         }
+        if pl == 0 && self.color {
+            self.cflat = color_offset(&self.rec.p[0], x, y, w, h, self.qp);
+        }
     }
 
     /// 葉を復元する (復号器と、符号器の最終経路)。
@@ -195,6 +214,31 @@ impl<'a> Pic<'a> {
         }
         self.un.fill(n.x, n.y, n.w(), n.h(), unit_of(n, lf));
     }
+}
+
+/// 復元した輝度の平らさ (0..=64)。1 画素あたりの傾きが小さいほど 64 に近い、非線形の関数。
+pub fn flatness(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32) -> i32 {
+    let mut s = 0i32;
+    for j in 0..h {
+        let r = &p.v[(y + j) * p.w + x..][..w];
+        s += r.windows(2).map(|v| (v[1] - v[0]).abs() as i32).sum::<i32>();
+        if j > 0 {
+            s += r.iter().zip(&p.v[(y + j - 1) * p.w + x..][..w]).map(|(a, b)| (a - b).abs() as i32).sum::<i32>();
+        }
+    }
+    // 1/16 単位の平均の傾き。粗い量子化ほど、残っている細部も当てにならないので緩める
+    let a = 16 * s / (w * h) as i32;
+    let t = 40 + (step(qp) / 80).min(60);
+    let r = 64 * t * t / (t * t + a * a);
+    // 半分より下は切り捨てる
+    (2 * r - 64).max(0)
+}
+
+/// 平らなブロックで色差の qp を下げる量。低いレートでだけ、平らさの二乗で効く。
+fn color_offset(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32) -> i32 {
+    let f = flatness(p, x, y, w, h, qp);
+    let m = 20 * (qp - 60).clamp(0, 16) / 16;
+    m * f * f >> 12
 }
 
 /// a = (w a + (8 - w) b) / 8
@@ -235,6 +279,8 @@ pub struct Effort {
     pub warp: usize,
     /// 3 枚目以降の参照フレームも調べる (動画)
     pub far: bool,
+    /// 調べる補間フィルターの数 (動画)
+    pub filt: usize,
 }
 
 pub struct Search<'a, 'b> {
@@ -254,6 +300,8 @@ pub struct Search<'a, 'b> {
     pub guide: Vec<(u8, Src)>,
     /// 32x32 ごとの qp の差 (全体の幅, 値)。空なら使わない
     pub dqs: &'b (usize, Vec<i8>),
+    /// 調べる補間フィルターの番号
+    pub flist: &'b [u8],
     pub me: Option<&'b crate::fast::Ctx<'b>>,
 }
 
@@ -598,6 +646,7 @@ impl Search<'_, '_> {
         let (mut j, mut lf, ci) = best.unwrap();
         self.pic.put(0, n, &cand[ci].p, &lf.q[0], lf.tx, lf.nb[0]);
         // 色差
+        let wc = self.wc * self.pic.color_weight();
         let mut bc: Option<(f32, u8, [residual::Quantized; 2], [Vec<i32>; 2])> = None;
         for cm in 0..4u8 {
             let mut s = Cost { m: self.m, c: 0.0 };
@@ -613,8 +662,8 @@ impl Search<'_, '_> {
                 transform::forward(0, w / 2, h / 2, &res, &mut c);
                 let ec = residual::energy(&c);
                 let rc = res_ctx(&self.pic.un, n, pl, lf.src[0].mode, 0, other);
-                let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / self.wc);
-                jc += self.wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
+                let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / wc);
+                jc += wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
                 other = if pl == 1 { q.nb as u8 + 1 } else { 0 };
                 qs.push(q);
                 ps.push(p);
@@ -872,7 +921,7 @@ impl Search<'_, '_> {
             for (src, blend) in top {
                 // 継承した変形も、送れる値に直してから始める
                 let base = [warp_base(&self.pic.un, n, false, src[0].rf), warp_base(&self.pic.un, n, true, src[1].rf)];
-                let mut s = src;
+                let mut s = src.map(|s| Src { ft: 0, ..s });
                 for (s, b) in s.iter_mut().zip(&base) {
                     if s.warped() {
                         s.wp = warp_snap(n, b, s.wp.map(|v| v as f32));
@@ -885,6 +934,31 @@ impl Search<'_, '_> {
                         add(self, s, blend, &mut res, &mut cand);
                     }
                 }
+            }
+            cand.sort_by(|a, b| a.j.total_cmp(&b.j));
+        }
+        // 補間フィルターを辞書から選び直す
+        if !self.flist.is_empty() && cand[0].j > (w * h) as f32 * me.quiet * 0.5 {
+            let top: Vec<([Src; 2], u8, f32)> = cand.iter().filter(|c| c.src[0].mode == MODE_INTER && !c.src[0].warped() && c.src[0].ft == 0).take(1).map(|c| (c.src, c.blend, c.j)).collect();
+            for (src, blend, j0) in top {
+                let near = [self.pic.un.get(x - 1, y), self.pic.un.get(x, y - 1)].map(|u| u.map_or(0, |u| u.src[0].ft));
+                let mut b: Option<Cand> = None;
+                let mut p = vec![];
+                for ft in near.into_iter().filter(|&f| f > 0).chain(self.flist.iter().copied()) {
+                    let s = src.map(|s| if s.mode == MODE_INTER { Src { ft, ..s } } else { s });
+                    self.pic.weighted(0, n, &Leaf { src: s, blend, ..Leaf::default() }, &mut p);
+                    self.residual(0, n, &p, &mut res);
+                    let d = Self::satd(&res, w, h);
+                    let lim = b.as_ref().map_or(j0, |b| b.j);
+                    if d < lim {
+                        let bits = self.pred_bits(n, s, blend);
+                        let j = d + sl * bits;
+                        if j < lim {
+                            b = Some(Cand { j, src: s, blend, lap: 0, p: std::mem::take(&mut p), bits });
+                        }
+                    }
+                }
+                cand.extend(b);
             }
             cand.sort_by(|a, b| a.j.total_cmp(&b.j));
         }
@@ -941,8 +1015,9 @@ impl Search<'_, '_> {
             transform::forward(0, w / 2, h / 2, &res, &mut c);
             let ec = residual::energy(&c);
             let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
-            let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam);
-            j += (e - ec).max(0.0) + q.dist + lam * q.bits;
+            let wc = self.pic.color_weight();
+            let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / wc);
+            j += wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
             other = if pl == 1 { q.nb as u8 + 1 } else { 0 };
             lf.nb[pl] = q.nb as u8;
             lf.q[pl] = q.q;
@@ -1077,7 +1152,7 @@ impl Search<'_, '_> {
                     .map(|&(i, sp)| {
                         let b = bits[[2, 3, 1][i]];
                         sc.spawn(move || {
-                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], dqs: me.dqs, par: me.par && n.lw.min(n.lh) > 5 };
+                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], dqs: me.dqs, flist: me.flist, par: me.par && n.lw.min(n.lh) > 5 };
                             let mut j = b;
                             let mut v = vec![];
                             for c in n.children(sp) {

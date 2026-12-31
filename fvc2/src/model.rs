@@ -229,6 +229,8 @@ pub struct Src {
     /// 3 次元の平面の回転・前後移動・傾きによる変形 (`predict::flow`)。すべて 0 なら平行移動。
     /// `mv` はブロックの中心での動き。
     pub wp: [i16; 6],
+    /// 補間フィルターの辞書の番号 (輝度、変形のないとき)。2 つの参照元で共通
+    pub ft: u8,
 }
 
 /// 変形の係数の範囲。
@@ -445,7 +447,28 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
     } else {
         o.wp = [0; 6];
     }
+    if let Some(f) = first.filter(|_| un.warp) {
+        o.ft = f.ft;
+    } else if un.warp && !o.warped() {
+        o.ft = code_filter(s, n, l, a, o.ft);
+    } else {
+        o.ft = 0;
+    }
     o
+}
+
+/// 辞書の番号。0 (基準) かどうかと、8 ビットの 2 分木。
+fn code_filter<S: Bits>(s: &mut S, n: &Node, l: Option<&Unit>, a: Option<&Unit>, v: u8) -> u8 {
+    let f = |u: Option<&Unit>| u.map_or(0, |u| u.src[0].ft as u32);
+    let (fl, fa) = (f(l), f(a));
+    let c = (fl != 0) as u32 + (fa != 0) as u32;
+    let sz = (n.lw + n.lh - 6) as u32;
+    if s.bit(Cls::Inter, &[896 + c, 896 + sz, 960 + c + 3 * sz], 12, (v != 0) as u32) == 0 {
+        return 0;
+    }
+    let near = if fl != 0 { fl } else { fa };
+    let t = tree(s, Cls::Mvd, 8, v as u32, |t| [2048 + t, 2304 + ((t * 5 + near * 37) & 255)], |i| 27 + (i > 5) as u32 + 2 * (near != 0) as u32);
+    t.max(1) as u8
 }
 
 /// 変形の係数。遠近の項は有無を 1 ビットで送る。
@@ -669,4 +692,16 @@ pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &m
 
 pub fn unit_of(n: &Node, lf: &Leaf) -> Unit {
     Unit { coded: true, mode: lf.src[0].mode, nb: lf.nb, lw: n.lw as u8, lh: n.lh as u8, src: lf.src, blend: lf.blend }
+}
+
+/// 辞書の番号の符号量の見積もり (順位付け用)。
+pub fn filter_bits(fz: &crate::entropy::Frozen, v: u8) -> f32 {
+    let mut n = 1u32;
+    let mut c = 0.0;
+    for i in (0..8).rev() {
+        let b = (v >> i & 1) as u32;
+        c += fz.cost(Cls::Mvd, &[2048 + n, 2304 + ((n * 5) & 255)], 27 + (7 - i > 5) as u32, b);
+        n = n << 1 | b;
+    }
+    c
 }

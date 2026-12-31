@@ -34,6 +34,7 @@ Video:
                        (default 16 for slow and above, 8 otherwise)
   --qpoff I,B1..B5     qp offsets of I and the five B levels
   --aq F               strength of per-block qp from temporal importance, 0 = off [1.8]
+  --no-flat            do not weight colour in flat areas nor repaint them (low bitrates)
   --no-denoise         do not temporally filter reference frames before coding
                        (slow and above; the filter averages out noise)
   --frames N           stop after N frames
@@ -84,6 +85,7 @@ struct Opt {
     gop: Option<usize>,
     qpoff: Option<Vec<i32>>,
     no_denoise: bool,
+    no_flat: bool,
     aq: Option<f32>,
     target: Option<usize>,
     frames: Option<usize>,
@@ -133,6 +135,7 @@ fn opts(a: &[String]) -> R<Opt> {
             "--lambda" => o.lambda = Some(num(k, v()?)?),
             "--keyint" => o.keyint = Some(num(k, v()?)?),
             "--aq" => o.aq = Some(num(k, v()?)?),
+            "--no-flat" => o.no_flat = true,
             "--no-denoise" => o.no_denoise = true,
             "--gop" => {
                 o.gop = Some(num(k, v()?)?);
@@ -155,9 +158,9 @@ fn opts(a: &[String]) -> R<Opt> {
 
 fn config(o: &Opt, video: bool) -> (Config, String) {
     let name = o.preset.clone().unwrap_or(if video { "slow" } else { "slower" }.into());
-    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false };
-    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false };
-    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes } else { 0 }, far: bi > 0 };
+    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 };
+    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 };
+    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes } else { 0 }, far: bi > 0, filt: if bi > 0 { 12 } else { 0 } };
     let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
     let (effort, fast) = match name.as_str() {
         // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路
@@ -184,6 +187,8 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         keyint: o.keyint.unwrap_or(250),
         fast,
         denoise: !o.no_denoise,
+        color: !effort.fast && !o.no_flat,
+        repaint: !effort.fast && !o.no_flat,
         aq: o.aq.unwrap_or(1.8),
         rd: fast.is_some() && !effort.fast,
         gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 16 }) } else { 1 },
@@ -498,9 +503,9 @@ fn info(p: &str) -> R<()> {
     File::open(p)?.read_to_end(&mut b)?;
     let d = Decoder::new(&b)?;
     println!("{p}: {}x{}, {} fps, {}", d.w, d.h, if d.fps.0 == 0 { "still, 0".into() } else { format!("{:.3}", d.fps.0 as f64 / d.fps.1.max(1) as f64) }, size(b.len()));
-    println!("frame  type  ref   qp  filter     bytes");
+    println!("frame  type  ref   qp  filter     bytes  new filters");
     for f in d.frames()? {
-        println!("{:5}  {:<4}  {:<3}  {:3}  {:<8}  {:6}", f.poc, tname(f.ty), if f.refd { "yes" } else { "" }, f.qp, FILTERS.get(f.filter as usize).unwrap_or(&"?"), f.bytes);
+        println!("{:5}  {:<4}  {:<3}  {:3}  {:<8}  {:6}  {}", f.poc, tname(f.ty), if f.refd { "yes" } else { "" }, f.qp, FILTERS.get(f.filter as usize).unwrap_or(&"?"), f.bytes, if f.filters > 0 { f.filters.to_string() } else { String::new() });
     }
     Ok(())
 }

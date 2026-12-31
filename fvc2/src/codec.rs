@@ -1,11 +1,13 @@
 //! 入力系とビットストリーム。フレーム: I / P / B (階層 GOP) / COPY。
 use crate::block::{Effort, Pic, Search, Tree};
+use crate::dict::{self, Bank};
 use crate::entropy::{Dec, Enc, Frozen, Model, Trace, CLASSES};
 use crate::fast;
 use crate::frame::{Frame, Plane};
 use crate::model::*;
 use crate::predict::{self, RefPic};
 use crate::prof::section;
+use crate::repaint;
 use crate::restore;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,6 +49,9 @@ pub struct Config {
     pub aq: f32,
     /// 参照の元になるフレームを、前後のフレームで雑音を減らしてから符号化する (`rd` のときだけ)
     pub denoise: bool,
+    /// 平らな所の色を重く見る / 平らな所を塗り直す
+    pub color: bool,
+    pub repaint: bool,
     /// 階層 GOP の長さ (1, 2, 4, 8)。1 なら B フレームなし
     pub gop: usize,
     /// qp の差: I フレーム、B フレームの階層 1, 2, 3
@@ -55,7 +60,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, gop: 1, qp_off: [0; 6] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, qp_off: [0; 6] }
     }
 }
 
@@ -237,11 +242,12 @@ fn decide_full(org: &Frame, refs: &[Arc<RefFrame>], cfg: &Config, qp: i32, enc: 
     let (w, h) = (org.p[0].w, org.p[0].h);
     let cqp = (qp + cfg.cqp_off).clamp(0, 127);
     let mut sp = Pic::new(w, h, qp, cqp, refs.iter().map(|r| &r.r).collect(), cfg.dirtx);
+    sp.color = cfg.color;
     let mut un = Units::new(w, h);
     let mut trees = vec![];
     for n in sbs(w, h, SB) {
         let snap = Frozen::new(&enc.m);
-        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, par: cfg.par };
+        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, flist: &[], par: cfg.par };
         let (_, mut t) = s.node(&n, f32::MAX).expect("search always finds a tree");
         sp = s.pic;
         write_tree(enc, &mut un, &sp.fc, &mut 0, &n, &mut t);
@@ -266,6 +272,25 @@ struct Task<'a> {
     fz: Arc<Frozen>,
     /// 32x32 ごとの qp の差
     dqs: (usize, Vec<i8>),
+    /// 補間フィルターの辞書と、このフレームでの入れ替え
+    bank: Arc<Bank>,
+    upd: Vec<(u8, dict::Free)>,
+}
+
+/// 調べるフィルターの番号: 番号の符号量の小さい順に `n` 個と、新しく入れ替えたもの。
+fn filter_list(fz: &Frozen, bank: &Bank, n: usize) -> Vec<u8> {
+    if n == 0 {
+        return vec![];
+    }
+    let mut v: Vec<(f32, u8)> = (1..dict::FIXED as u8).chain(bank.live.iter().copied()).map(|i| (filter_bits(fz, i), i)).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut o: Vec<u8> = v.iter().take(n).map(|v| v.1).collect();
+    for &i in bank.live.iter().take(n / 2) {
+        if !o.contains(&i) {
+            o.push(i);
+        }
+    }
+    o
 }
 
 /// 波状並列の RD 決定。64x64 ごとに周囲だけを切り出した小さな画像で探索し、結果を書き戻す。
@@ -279,6 +304,7 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         .iter()
         .map(|t| (!t.refs.is_empty()).then(|| fast::prepare(t.org, &t.small, t.poc, &t.refs, t.qp, (t.qp + cfg.cqp_off).clamp(0, 127), lambda(cfg, t.qp), fast, &t.fz)))
         .collect();
+    let flist: Vec<Vec<u8>> = tasks.iter().map(|t| if t.refs.is_empty() { vec![] } else { filter_list(&t.fz, &t.bank, cfg.effort.filt) }).collect();
     let glob: Vec<_> = tasks.iter().map(|_| Mutex::new((Frame::new(w, h), Units::new(w, h), (0..bw * bh).map(|_| None).collect::<Vec<Option<Tree>>>()))).collect();
     fast::waves(tasks.len(), bw, bh, |k, bx, by| {
         let t = &tasks[k];
@@ -292,6 +318,8 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         (pic.un.ox, pic.un.oy) = (x0, y0);
         pic.fc.ktx = true;
         link(&mut pic.un, t.poc, &t.refs);
+        pic.bank = t.bank.clone();
+        pic.color = cfg.color;
         let mut o = Frame::new(x1 - x0, y1 - y0);
         for pl in 0..3 {
             copy_rect(&t.org.p[pl], x0 >> (pl > 0) as usize, y0 >> (pl > 0) as usize, &mut o.p[pl]);
@@ -310,7 +338,7 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         }
         let n = Node { x: x - x0, y: y - y0, lw: SB_VIDEO, lh: SB_VIDEO, bt: 0 };
         // 右隣の 64x64 は枠の外と同じ扱いにならないよう、幅は画像全体の端でだけ切る
-        let mut sr = Search { pic, org: &o, m: &t.fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx[k].as_ref(), hint: Default::default(), guide: cx[k].as_ref().map_or(vec![], |c| c.guide(x, y)), dqs: &t.dqs };
+        let mut sr = Search { pic, org: &o, m: &t.fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx[k].as_ref(), hint: Default::default(), guide: cx[k].as_ref().map_or(vec![], |c| c.guide(x, y)), dqs: &t.dqs, flist: &flist[k] };
         let (_, tree) = sr.node(&n, f32::MAX).expect("search always finds a tree");
         let pic = sr.pic;
         let mut g = glob[k].lock().unwrap();
@@ -402,7 +430,7 @@ fn frame_header(t: FrameType, qp: i32, cfg: &Config, filt: u8, refd: bool, dpoc:
         o.push((dpoc + 128) as u8);
     }
     if t != FrameType::Copy {
-        o.push(qp as u8);
+        o.push(qp as u8 | (cfg.color as u8) << 7);
         o.push((cfg.cqp_off.clamp(-64, 63) + 64) as u8);
     }
     o
@@ -419,6 +447,10 @@ struct Header {
     qp: i32,
     cqp: i32,
     taps: restore::Taps,
+    color: bool,
+    repaint: bool,
+    /// 補間フィルターの入れ替え
+    upd: Vec<(u8, dict::Free)>,
     len: usize,
 }
 
@@ -433,9 +465,14 @@ fn parse_header(b: &[u8]) -> Result<Header, String> {
         len = 2;
     }
     let (mut qp, mut cqp) = (0, 0);
+    let (mut color, mut repaint) = (false, false);
     if ty != FrameType::Copy {
-        qp = g(len)?.min(127);
-        cqp = (qp + g(len + 1)? - 64).clamp(0, 127);
+        qp = g(len)?;
+        color = qp > 127;
+        qp &= 127;
+        let c = g(len + 1)?;
+        repaint = c > 127;
+        cqp = (qp + (c & 127) - 64).clamp(0, 127);
         len += 2;
     }
     let filt = (t >> 3 & 3) as u8;
@@ -445,7 +482,14 @@ fn parse_header(b: &[u8]) -> Result<Header, String> {
         taps = v;
         len += n;
     }
-    Ok(Header { ty, dirtx: t & 4 != 0, filt, refd: t & 32 != 0, sb: if t & 128 != 0 { SB_VIDEO } else { SB }, dpoc, qp, cqp, taps, len })
+    let video = t & 128 != 0;
+    let mut upd = vec![];
+    if video && t & 4 != 0 {
+        let (v, n) = dict::read(&b[len..])?;
+        upd = v;
+        len += n;
+    }
+    Ok(Header { ty, dirtx: t & 4 != 0 && !video, upd, filt, refd: t & 32 != 0, sb: if t & 128 != 0 { SB_VIDEO } else { SB }, dpoc, qp, cqp, taps, color, repaint, len })
 }
 
 pub struct Coded {
@@ -474,6 +518,8 @@ struct Ready {
     trees: Vec<Tree>,
     fc: FrameCtx,
     refs: Vec<Arc<RefFrame>>,
+    /// このフレームから学習した補間フィルター
+    learned: Vec<dict::Free>,
 }
 
 /// 解析を待つ GOP (最後が I / P)。
@@ -509,6 +555,10 @@ pub struct Encoder {
     out: Vec<Coded>,
     /// 学習用に構文を記録する
     pub record: bool,
+    /// 補間フィルターの辞書、次の P で送るフィルター、次に入れ替える番号
+    bank: Arc<Bank>,
+    learned: Vec<dict::Free>,
+    slot: u8,
 }
 
 /// 事前学習だけの固定モデル (高速経路の符号量の見積もり)。
@@ -519,7 +569,9 @@ fn frozen() -> &'static Frozen {
 
 impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
-        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, gjob: None, out: vec![], record: false }
+        // 最速の経路は、色差の刻みをブロックごとに変えない
+        let cfg = Config { color: cfg.color && (cfg.fast.is_none() || cfg.rd), ..cfg };
+        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, bank: Bank::fixed(), learned: vec![], slot: dict::FIXED as u8, gjob: None, out: vec![], record: false }
     }
 
     fn finish_job(&mut self) {
@@ -694,7 +746,7 @@ impl Encoder {
     }
 
     /// 互いに参照しないフレームをまとめて解析し、復元する。入力は (画像, 直前の I / P, 深さ, 参照されるか)。
-    fn analyze_set(&self, set: &[(&(i32, Frame), i32, usize, bool)], pool: &[&(i32, Frame)], dqs: &[(usize, Vec<i8>)]) -> Vec<Ready> {
+    fn analyze_set(&mut self, set: &[(&(i32, Frame), i32, usize, bool)], pool: &[&(i32, Frame)], dqs: &[(usize, Vec<i8>)]) -> Vec<Ready> {
         let cfg = &self.cfg;
         let mut copies: Vec<Option<Ready>> = vec![];
         let mut tasks = vec![];
@@ -725,14 +777,26 @@ impl Encoder {
                 let head = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..cfg.clone() }, 0, refd, poc - base);
                 let s = &refs[0];
                 let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0 });
-                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false }, refs: vec![] }));
+                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false }, refs: vec![], learned: vec![] }));
                 continue;
             }
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
             let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
             let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained_video())));
             let org = cl.as_ref().unwrap_or(org);
-            tasks.push(Task { org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, 127), refs, fz, dqs: dq.clone() });
+            // 辞書: I フレームで初めに戻し、P フレームで直前の P から学習した分を入れ替える
+            let mut upd = vec![];
+            if intra {
+                self.bank = Bank::fixed();
+                self.learned.clear();
+            } else if depth == 0 {
+                for f in self.learned.drain(..) {
+                    upd.push((self.slot, f));
+                    self.slot = if self.slot == 255 { dict::FIXED as u8 } else { self.slot + 1 };
+                }
+                self.bank = self.bank.updated(&upd);
+            }
+            tasks.push(Task { bank: self.bank.clone(), upd, org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, 127), refs, fz, dqs: dq.clone() });
             copies.push(None);
         }
         let mut done = vec![];
@@ -747,7 +811,11 @@ impl Encoder {
             });
         }
         let mut done = done.into_iter();
-        copies.into_iter().map(|c| c.unwrap_or_else(|| done.next().unwrap())).collect()
+        let mut o: Vec<Ready> = copies.into_iter().map(|c| c.unwrap_or_else(|| done.next().unwrap())).collect();
+        if let Some(r) = o.iter_mut().find(|r| !r.learned.is_empty()) {
+            self.learned = std::mem::take(&mut r.learned);
+        }
+        o
     }
 
     fn code_b(&mut self, v: &[(i32, Frame)], depth: usize) {
@@ -801,7 +869,7 @@ impl Encoder {
             let mut pic = Pic::new(org.p[0].w, org.p[0].h, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
             let mut trees;
             if intra {
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, flist: &[], par: false };
                 trees = vec![];
                 let _t = section("I frame");
                 for n in sbs(org.p[0].w, org.p[0].h, SB) {
@@ -818,7 +886,7 @@ impl Encoder {
                 let _t = section("intra in P/B");
                 pic.rec = a.rec;
                 trees = a.trees;
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, flist: &[], par: false };
                 for (n, t) in sbs(org.p[0].w, org.p[0].h, SB).zip(&mut trees) {
                     s.finish_intra(&n, t);
                 }
@@ -838,10 +906,12 @@ impl Encoder {
             enc = Some(e);
         }
         let t = section("filter");
-        let (rec, filt, extra) = filtered(d.rec, &d.un, org, qp, cqp, &cfg);
+        let (mut rec, filt, extra) = filtered(d.rec, &d.un, org, qp, cqp, &cfg);
+        let paint = repainted(&mut rec, org, qp, cqp, &cfg);
         drop(t);
         let t = section("reference");
         let mut head = frame_header(ty, qp, &Config { dirtx: fc.dirtx, ..cfg.clone() }, filt, refd, dpoc);
+        *head.last_mut().unwrap() |= (paint as u8) << 7; // 色差の qp の差のバイト
         head.extend(extra);
         let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
         let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist });
@@ -881,15 +951,42 @@ impl Encoder {
 /// 解析の済んだフレームにフィルターを掛け、参照用の画像を作る。
 fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let cqp = (t.qp + cfg.cqp_off).clamp(0, 127);
-    let (rec, filt, extra) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
+    let (mut rec, filt, extra) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
+    let paint = repainted(&mut rec, t.org, t.qp, cqp, cfg);
     let nref = t.refs.len();
     let (mvs, mdist) = if nref > 0 { (Arc::new(motion_field(&d.un, t.poc, &t.refs)), t.poc - t.refs[0].poc) } else { (Arc::default(), 0) };
     let mut head = frame_header(t.ty, t.qp, &Config { dirtx: false, ..cfg.clone() }, filt, t.refd, t.poc - t.base);
+    *head.last_mut().unwrap() |= (paint as u8) << 7; // 色差の qp の差のバイト
     head[0] |= 1 << 7; // 最上位ブロックは 64x64
     head.extend(extra);
+    if !t.upd.is_empty() {
+        head[0] |= 1 << 2;
+        head.extend(dict::write(&t.upd));
+    }
+    let mut learned = vec![];
+    if t.ty == FrameType::P && cfg.effort.filt > 0 {
+        let y: Vec<&predict::RefPlane> = t.refs.iter().map(|r| &r.r.p[0]).collect();
+        learned = dict::learn(&t.org.p[0], &d.un, &y, &t.bank, crate::residual::step(t.qp) as f32 / 16.0);
+    }
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
-    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true }, refs: t.refs }
+    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true }, refs: t.refs, learned }
+}
+
+/// 平らな所の塗り直し。誤差が目立って増えるフレームでは使わない。
+fn repainted(rec: &mut Frame, org: &Frame, qp: i32, cqp: i32, cfg: &Config) -> bool {
+    if !cfg.repaint || qp < 48 {
+        return false;
+    }
+    let mut f = rec.clone();
+    repaint::apply(&mut f, qp, cqp);
+    // 人の目に付く平らな所の色を重く見て、色差を 4 倍で数える
+    let sse = |a: &Frame| -> i64 { (0..3).map(|p| [1, 4, 4][p] * a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
+    if sse(&f) * 100 <= sse(rec) * 101 {
+        *rec = f;
+        return true;
+    }
+    false
 }
 
 /// ループフィルターを掛ける。戻り値は (画像, 種類, 送る係数)。種類は 0 なし, 1 学習済み, 2 デブロック, 3 デブロックと線形フィルター。
@@ -947,6 +1044,8 @@ fn is_copy(org: &Frame, r: &Frame, qp: i32) -> bool {
 }
 
 pub struct FrameInfo {
+    /// 入れ替えた補間フィルターの数
+    pub filters: usize,
     pub ty: FrameType,
     pub poc: i32,
     pub qp: i32,
@@ -967,6 +1066,7 @@ pub struct Decoder<'a> {
     /// 表示待ちのフレーム
     wait: BTreeMap<i32, Arc<RefFrame>>,
     shown: i32,
+    bank: Arc<Bank>,
 }
 
 impl<'a> Decoder<'a> {
@@ -980,7 +1080,7 @@ impl<'a> Decoder<'a> {
         if w == 0 || h == 0 || w > 65535 || h > 65535 || w * h > 1 << 28 {
             return Err("invalid picture size".into());
         }
-        Ok(Decoder { d, p, w, h, fps, dpb: Dpb::default(), model: None, last: -1, wait: BTreeMap::new(), shown: -1 })
+        Ok(Decoder { d, p, w, h, fps, dpb: Dpb::default(), model: None, last: -1, wait: BTreeMap::new(), shown: -1, bank: Bank::fixed() })
     }
 
     fn unit(&self, p: &mut usize) -> Result<&'a [u8], String> {
@@ -1004,7 +1104,7 @@ impl<'a> Decoder<'a> {
                 last = poc;
                 anchor = poc;
             }
-            v.push(FrameInfo { ty: h.ty, poc, qp: h.qp, filter: h.filt, refd: h.refd, bytes: b.len() });
+            v.push(FrameInfo { ty: h.ty, poc, qp: h.qp, filter: h.filt, refd: h.refd, bytes: b.len(), filters: h.upd.len() });
         }
         Ok(v)
     }
@@ -1053,8 +1153,11 @@ impl<'a> Decoder<'a> {
             let (w, h) = (pad8(self.w), pad8(self.h));
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             pic.fc.ktx = hd.sb == SB_VIDEO;
+            pic.color = hd.color;
             if pic.fc.ktx {
                 link(&mut pic.un, poc, &refs);
+                self.bank = if intra { Bank::fixed() } else { self.bank.updated(&hd.upd) };
+                pic.bank = self.bank.clone();
             }
             let m = if intra { None } else { self.model.take() };
             let prior = if hd.sb == SB_VIDEO { Model::pretrained_video } else { Model::pretrained };
@@ -1066,6 +1169,10 @@ impl<'a> Decoder<'a> {
             let (mvs, mdist) = if un.warp && !intra { (Arc::new(motion_field(&un, poc, &refs)), poc - refs[0].poc) } else { (Arc::default(), 0) };
             self.model = Some(s.m);
             let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp, &hd.taps).ok_or("unsupported filter")?;
+            let mut f = f;
+            if hd.repaint {
+                repaint::apply(&mut f, hd.qp, hd.cqp);
+            }
             RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist }
         };
         let rf = Arc::new(rf);
@@ -1102,7 +1209,7 @@ pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
         (o, c.rec.f.resized(w, h), qp, c.stat)
     };
     let mut light = cfg.clone();
-    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false };
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 };
     light.filter = 0;
     let (mut lo, mut hi) = (0, 127);
     while lo < hi {

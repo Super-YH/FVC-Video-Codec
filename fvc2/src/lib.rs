@@ -2,6 +2,7 @@
 //! 復号の計算はすべて整数で行う。
 pub mod block;
 pub mod codec;
+pub mod dict;
 pub mod entropy;
 pub mod fast;
 pub mod filter;
@@ -9,6 +10,7 @@ pub mod frame;
 pub mod model;
 pub mod predict;
 pub mod prof;
+pub mod repaint;
 pub mod residual;
 pub mod restore;
 pub mod transform;

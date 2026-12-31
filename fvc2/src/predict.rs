@@ -545,6 +545,13 @@ pub fn half_planes(r: &RefPlane) -> [Vec<i16>; 3] {
     o
 }
 
+/// 辞書のフィルターによる輝度の平行移動。整数の位置でもフィルターを掛ける。
+pub fn motion_dict(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), f: &crate::dict::Set, out: &mut Vec<i32>) {
+    let o = r.off(x as i32 + (mv.0 >> 2), y as i32 + (mv.1 >> 2), w, h);
+    thread_local!(static T: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(vec![]) });
+    T.with_borrow_mut(|t| interp(&r.v[o - 3 * r.s - 3..], r.s, w, h, &f[0][(mv.0 & 3) as usize], &f[1][(mv.1 & 3) as usize], 14, t, out));
+}
+
 /// 平行移動。`mv` は輝度の 1/4 画素 (色差では 1/8 画素) 単位。画面の外は端の値。
 pub fn motion(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), chroma: bool, out: &mut Vec<i32>) {
     let q = if chroma { 3 } else { 2 };

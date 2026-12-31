@@ -40,7 +40,7 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 }][k];
     Config { qp, effort, ..Config::default() }
 }
 
@@ -76,8 +76,8 @@ fn realtime_path_matches_encoder() {
             let (k, rd) = if k > 2 { (2, k - 2) } else { (k, 0) };
             let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, keep: rd as u8 * 2, rdoq: k > 1, satd: k > 0 });
             let effort = match rd {
-                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false },
-                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd, far: rd > 1 },
+                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 },
+                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd, far: rd > 1, filt: rd * 4 },
             };
             let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-5, 4, 7, 9, 10, 11], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);
@@ -167,7 +167,7 @@ fn turning_plane_matches_encoder() {
     let fr: Vec<Frame> = (0..10).map(view).collect();
     let fast = Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
     let run = |warp| {
-        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp, far: true };
+        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp, far: true, filt: 12 };
         let c = Config { qp: 48, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-5, 4, 7, 9, 10, 11], ..Config::default() };
         let (d, r, _) = stream(&fr, c);
         assert!(decode(&d).unwrap() == r, "warp {warp}");
@@ -175,4 +175,42 @@ fn turning_plane_matches_encoder() {
     };
     let (a, b) = (run(0), run(2));
     assert!(b < a, "{b} >= {a}");
+}
+
+/// ぼけ方の変わる平行移動。辞書の入れ替えが送られても、復号結果は符号器と一致する。
+#[test]
+fn filter_dictionary_matches_encoder() {
+    use fvc2::fast::FastCfg;
+    let (w, h) = (320, 192);
+    let tex = |x: i32, y: i32| -> f32 {
+        let k = (x as i64 * 7919 + y as i64 * 104729 + (x * y) as i64 * 31).rem_euclid(251);
+        60.0 + k as f32 * 0.5 + 20.0 * (x as f32 * 0.2).sin()
+    };
+    let view = |t: usize| {
+        // 1/4 画素ずつ動き、GOP ごとにぼけの強さが変わる
+        let (b, s) = (0.12 * (1 + t / 4 % 3) as f32, t as f32 * 1.25);
+        let mut d = vec![];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let (i, f) = ((x as f32 + s).floor() as i32, (x as f32 + s).fract());
+                let p = |i: i32| tex(i, y) * (1.0 - 2.0 * b) + b * (tex(i, y - 1) + tex(i, y + 1));
+                let v = p(i) * (1.0 - f) + p(i + 1) * f;
+                d.extend([v as u8; 3]);
+            }
+        }
+        rgb_to_frame(&Rgb { w, h, d })
+    };
+    let fr: Vec<Frame> = (0..17).map(view).collect();
+    let fast = Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
+    let run = |filt| {
+        let effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp: 0, far: true, filt };
+        let c = Config { qp: 40, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-5, 3, 6, 9, 11, 12], ..Config::default() };
+        let (d, r, _) = stream(&fr, c);
+        assert!(decode(&d).unwrap() == r, "filt {filt}");
+        let sent: usize = Decoder::new(&d).unwrap().frames().unwrap().iter().map(|f| f.filters).sum();
+        (d.len(), sent)
+    };
+    let (a, b) = (run(0), run(12));
+    assert!(a.1 == 0 && b.1 > 0, "filters sent: {} {}", a.1, b.1);
+    assert!(b.0 < a.0, "{} >= {}", b.0, a.0);
 }
