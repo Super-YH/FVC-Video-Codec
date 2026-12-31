@@ -187,7 +187,7 @@ pub fn fit(p: &mut Plane, org: &Plane, prev: Option<&Plane>, st: i32, lam: f32) 
         }
         // 座標ごとの降下で、送るビットに見合う重みだけを残す
         let l = lam as f64 * 256.0;
-        let cost = |v: i8| if v == 0 { 0.5 } else { 4.0 + 2.0 * (v.unsigned_abs() as f64).log2() };
+        let cost = |v: i8| if v == 0 { 0.5 } else { 8.0 + 2.0 * (v.unsigned_abs() as f64).log2() };
         let gain = |v: &[i8; 3]| -> f64 {
             let f = v.map(|v| v as f64 / (1 << GQ) as f64);
             let mut s = 0.0;
@@ -217,7 +217,7 @@ pub fn fit(p: &mut Plane, org: &Plane, prev: Option<&Plane>, st: i32, lam: f32) 
         }
         g[0] = (v, best + l * 1.5);
     });
-    if g.iter().map(|g| g.1).sum::<f64>() < lam as f64 * 256.0 * 40.0 {
+    if g.iter().map(|g| g.1).sum::<f64>() < lam as f64 * 256.0 * 90.0 {
         return None;
     }
     let g: Gains = std::array::from_fn(|k| g[k].0);

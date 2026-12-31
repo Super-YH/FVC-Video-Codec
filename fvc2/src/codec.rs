@@ -1160,7 +1160,8 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let cqp = chroma_qp(t.qp, cfg);
     let (mut rec, filt, taps) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
     let st = crate::residual::step(t.qp);
-    let gains = if cfg.pqmf { pqmf::fit(&mut rec.p[0], &t.org.p[0], t.refs.first().map(|r| &r.f.p[0]), st, lambda(cfg, t.qp)) } else { None };
+    // 後の GOP まで参照される I / P では、そのフレームに合わせた補正が後の予測の邪魔になるので B だけに使う
+    let gains = if cfg.pqmf && t.ty == FrameType::B { pqmf::fit(&mut rec.p[0], &t.org.p[0], t.refs.first().map(|r| &r.f.p[0]), st, lambda(cfg, t.qp)) } else { None };
     let paint = repainted(&mut rec, t.org, t.qp, cqp, cfg);
     let anchor = t.ty != FrameType::B;
     let store = t.store.filter(|_| anchor).map(|s| Arc::new(s.update(&rec, t.refs.first().map(|r| &r.f), t.dst as usize, st, &t.ops)));
