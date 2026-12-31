@@ -54,11 +54,40 @@ pub struct Units {
     pub tw: usize,
     /// 中間フレームの参照番号 (0: なし)
     pub mid: u8,
+    /// 近い参照フレーム 2 枚までの、8x8 ごとの符号化の要約 (`note`)。横は `nw` 個
+    pub notes: Vec<std::sync::Arc<Vec<u8>>>,
+    pub nw: usize,
 }
 
 impl Units {
     pub fn new(w: usize, h: usize) -> Self {
-        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; MAX_REFS], tm: None, tw: 0, mid: 0 }
+        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; MAX_REFS], tm: None, tw: 0, mid: 0, notes: vec![], nw: 0 }
+    }
+    /// 参照フレームとして残す要約: 残差の量 (0..4) | 分割の細かさ (0..4) << 2。
+    pub fn note(&self) -> Vec<u8> {
+        self.v
+            .iter()
+            .map(|u| {
+                let nb = match u.nb[0] { 0 => 0, 1..=2 => 1, 3..=5 => 2, _ => 3 };
+                nb | u.lw.min(u.lh).saturating_sub(3).min(3) << 2
+            })
+            .collect()
+    }
+    /// n と同じ場所を参照フレームがどう符号化していたか (0..64): 2 枚それぞれの残差の量と、最も細かい分割。
+    pub fn hint(&self, n: &Node) -> Option<u32> {
+        let a = self.notes.first()?;
+        let b = self.notes.last()?;
+        let (x0, y0) = ((n.x + self.ox) / 8, (n.y + self.oy) / 8);
+        let (dx, dy) = (n.w() / 8 - 1, n.h() / 8 - 1);
+        let (mut p, mut q, mut s) = (0, 0, 3);
+        for (i, j) in [(0, 0), (dx, 0), (0, dy), (dx, dy), (dx / 2, dy / 2)] {
+            let k = (y0 + j) * self.nw + (x0 + i).min(self.nw - 1);
+            let (u, v) = (*a.get(k).unwrap_or(&12), *b.get(k).unwrap_or(&12));
+            p = p.max(u & 3);
+            q = q.max(v & 3);
+            s = s.min(u >> 2).min(v >> 2);
+        }
+        Some((p | q << 2 | s << 4) as u32)
     }
     /// 時間の距離に比例させた動き。
     fn scale(&self, mv: (i16, i16), from: i32, rf: u8) -> (i16, i16) {
@@ -209,6 +238,8 @@ pub fn code_split<S: Bits>(s: &mut S, un: &Units, n: &Node, sp: Split) -> Split 
     let nb = |u: Option<&Unit>| u.map_or(3, |u| (u.nb[0] as u32).div_ceil(3).min(2));
     let sz = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3); // 0..36
     let bt = n.bt as u32;
+    let hint = un.hint(n);
+    let (t, m) = (hint.unwrap_or(0), 4 + hint.is_some() as usize);
     let (dl, da) = (d(l, false).max(d(l2, false)), d(a, true).max(d(a2, true)));
     let mut go = |k: u32, v: bool| {
         let c = [
@@ -216,8 +247,9 @@ pub fn code_split<S: Bits>(s: &mut S, un: &Units, n: &Node, sp: Split) -> Split 
             k | sz << 2 | bt.min(3) << 8,
             k | nb(l) << 2 | nb(a) << 4 | (n.lw as u32 + n.lh as u32 - 6) << 6,
             k | (d(l, false)) << 2 | d(l2, false) << 4 | d(a, true) << 6 | d(a2, true) << 8,
+            k | sz << 2 | t << 8,
         ];
-        s.bit(Cls::Split, &c, k | (n.lw as u32 - 3) << 2, v as u32) != 0
+        s.bit(Cls::Split, &c[..m], k | (n.lw as u32 - 3) << 2, v as u32) != 0
     };
     let (q, h, v) = (n.allow(Split::Quad), n.allow(Split::Hor), n.allow(Split::Ver));
     if !(q || h || v) || !go(0, sp != Split::None) {
@@ -327,6 +359,8 @@ pub struct Leaf {
     pub tool: u8,
     /// 予測に足す線画 (輝度)
     pub lines: Vec<Line>,
+    /// 予測画像の模様 (`residual::activity`)
+    pub act: u8,
     pub nb: [u8; 3],
     pub q: [Vec<i32>; 3],
 }
@@ -348,9 +382,11 @@ pub fn code_pred<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src: [Sr
     let ma = a.map_or(63, |u| u.mode as u32);
     let sz = (n.lw + n.lh - 6) as u32; // 0..10
     let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
+    let hint = un.hint(n);
+    let (t, m) = (hint.unwrap_or(0) << 5 | (sz / 2) << 11, 3 + hint.is_some() as usize);
     if nref > 0 {
-        let c = [kind(ml) | kind(ma) << 3, sq, sz | (l.is_some_and(|u| u.nb[0] > 0) as u32) << 4 | (a.is_some_and(|u| u.nb[0] > 0) as u32) << 5];
-        if s.bit(Cls::Inter, &c, 0, (mode == MODE_INTER) as u32) != 0 {
+        let c = [kind(ml) | kind(ma) << 3, sq, sz | (l.is_some_and(|u| u.nb[0] > 0) as u32) << 4 | (a.is_some_and(|u| u.nb[0] > 0) as u32) << 5, t];
+        if s.bit(Cls::Inter, &c[..m], 0, (mode == MODE_INTER) as u32) != 0 {
             // 周囲の予測の継承 (参照元、動き、重みをまとめて)
             let same = |u: &Unit| u.blend == blend && u.src[0] == src[0] && (blend == 0 || u.src[1] == src[1]);
             let (il, ia) = (l.filter(|u| u.mode == MODE_INTER), a.filter(|u| u.mode == MODE_INTER));
@@ -360,12 +396,12 @@ pub fn code_pred<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src: [Sr
             for (i, u) in list.iter().enumerate() {
                 let k = i as u32 + first as u32;
                 let c = if k < 2 {
-                    [256 + k + 2 * av + 16 * u.blend.min(1) as u32, 256 + k + 2 * sq + 128 * (nref.min(2) as u32 - 1), 256 + k + 2 * sz + 32 * u.nb[0].min(3) as u32]
+                    [256 + k + 2 * av + 16 * u.blend.min(1) as u32, 256 + k + 2 * sq + 128 * (nref.min(2) as u32 - 1), 256 + k + 2 * sz + 32 * u.nb[0].min(3) as u32, t | (1 + k + 2 * u.blend.min(1) as u32)]
                 } else {
                     let k = (k - 2).min(3);
-                    [704 + k + 4 * av + 32 * u.blend.min(1) as u32, 704 + k + 4 * sq, 704 + k + 4 * sz + 64 * (list.len() - i - 1).min(3) as u32]
+                    [704 + k + 4 * av + 32 * u.blend.min(1) as u32, 704 + k + 4 * sq, 704 + k + 4 * sz + 64 * (list.len() - i - 1).min(3) as u32, t | (5 + k)]
                 };
-                if s.bit(Cls::Inter, &c, if k < 2 { 5 + k } else { 9 }, same(u) as u32) != 0 {
+                if s.bit(Cls::Inter, &c[..m], if k < 2 { 5 + k } else { 9 }, same(u) as u32) != 0 {
                     return (u.src, u.blend);
                 }
             }
@@ -403,7 +439,9 @@ fn code_blend<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src0: Src, 
     let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
     let m0 = src0.mode as u32;
     let p = (nref > 0) as u32;
-    if s.bit(Cls::Blend, &[m0 | p << 6, sq | p << 6, 256 + kind(m0) * 2 + p], p, (blend != 0) as u32) == 0 {
+    let hint = un.hint(n);
+    let c = [m0 | p << 6, sq | p << 6, 256 + kind(m0) * 2 + p, hint.unwrap_or(0) | (sq % 6).max(sq / 6) << 6 | ((m0 == MODE_INTER as u32) as u32) << 9];
+    if s.bit(Cls::Blend, &c[..3 + hint.is_some() as usize], p, (blend != 0) as u32) == 0 {
         return (Src::default(), 0);
     }
     let b1 = s.bit(Cls::Blend, &[128 + m0, 128 + kind(m0), 300], 2, (blend == 1) as u32);
@@ -599,6 +637,8 @@ pub fn res_ctx(un: &Units, n: &Node, pl: usize, mode: u8, tx: u8, other: u8) -> 
         ktx: false,
         tools: false,
         tool: 0,
+        act: 0,
+        hint: un.hint(n).map_or(0, |h| h as u8 + 1),
     }
 }
 
@@ -686,7 +726,9 @@ pub fn code_lap<S: Bits>(s: &mut S, un: &Units, n: &Node, src: &[Src; 2], blend:
     }
     let k = a as u32 | (l as u32) << 1;
     let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
-    s.bit(Cls::Filt, &[k | sq << 2, k | ((blend > 0) as u32) << 2 | ((n.lw + n.lh - 6) as u32) << 3], (blend > 0) as u32, v as u32) as u8
+    let hint = un.hint(n);
+    let c = [k | sq << 2, k | ((blend > 0) as u32) << 2 | ((n.lw + n.lh - 6) as u32) << 3, k | hint.unwrap_or(0) << 2 | ((blend > 0) as u32) << 8];
+    s.bit(Cls::Filt, &c[..2 + hint.is_some() as usize], (blend > 0) as u32, v as u32) as u8
 }
 
 /// 線画を使える大きさか。
@@ -694,11 +736,12 @@ pub fn line_ok(n: &Node) -> bool {
     n.lw <= 6 && n.lh <= 6
 }
 
-/// 葉の構文。復号時は `lf` を埋める。
-pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &mut Leaf) {
+/// 葉の構文。復号時は `lf` を埋める。`act`: 予測の決まった葉の、予測画像の模様 (動画)
+pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &mut Leaf, act: &mut dyn FnMut(&Leaf) -> u8) {
     (lf.src, lf.blend) = code_pred(s, un, n, fc.nref, lf.src, lf.blend);
     if fc.ktx {
         lf.lap = code_lap(s, un, n, &lf.src, lf.blend, lf.lap);
+        lf.act = act(lf);
     }
     let mode = lf.src[0].mode;
     if fc.tools && line_ok(n) {
@@ -721,7 +764,7 @@ pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &m
         }
         let mut rc = res_ctx(un, n, pl, mode, if pl == 0 { lf.tx } else { 0 }, other);
         rc.ktx = pl == 0 && fc.ktx && transform::learned_ok(w, h);
-        (rc.tools, rc.tool) = (pl == 0 && fc.tools, lf.tool);
+        (rc.tools, rc.tool, rc.act) = (pl == 0 && fc.tools, lf.tool, lf.act);
         let (nb, tx, tool) = residual::code(s, w, h, &rc, &mut lf.q[pl]);
         if pl == 0 {
             lf.tool = tool;

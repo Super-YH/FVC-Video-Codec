@@ -66,6 +66,35 @@ pub struct ResCtx {
     /// 残差の道具 (`tools`) を使えるブロックか、と使う道具の番号
     pub tools: bool,
     pub tool: u8,
+    /// 予測画像の模様の強さと向き (`activity`)。0: 使わない
+    pub act: u8,
+    /// 参照フレームの同じ場所の要約 + 1 (`Units::hint`)。0: なし
+    pub hint: u8,
+}
+
+/// 予測画像の模様: 1 + 強さ (0..8、量子化幅に対する傾きの対数) + 8 * 向き (0: 両方、1: 横に変化、2: 縦に変化)。
+pub fn activity(p: &[i32], w: usize, h: usize, st: i32) -> u8 {
+    let (a, b) = gradients(p, w);
+    let v = (a + b) as u64 * 8192 / ((w * h) as u64 * st as u64);
+    let l = (v.max(1).ilog2() as i32 - 3).clamp(0, 7) as u8;
+    let d = if 2 * a > 3 * b { 1 } else if 2 * b > 3 * a { 2 } else { 0 };
+    1 + l + 8 * d
+}
+
+crate::predict::simd! {
+/// 横と縦の隣との差の絶対値の和。
+pub fn gradients(p: &[i32], w: usize) -> (u32, u32) {
+    let (mut a, mut b) = (0u32, 0u32);
+    for r in p.chunks_exact(w) {
+        for (x, y) in r[1..].iter().zip(r) {
+            a += x.abs_diff(*y);
+        }
+    }
+    for (x, y) in p[w..].iter().zip(p) {
+        b += x.abs_diff(*y);
+    }
+    (a, b)
+}
 }
 
 #[inline]
@@ -114,6 +143,8 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
     let end = |b: usize| ENDS[b].min(sc.pos.len());
     let cd = rc.cls as u32;
     let oth = rc.other.min(15) as u32;
+    let act = rc.act.saturating_sub(1) as u32; // 0..24
+    let ex = (rc.act > 0) as usize;
     // 有効バンド数: 単項符号
     let mut k = 0usize;
     while k < sc.nbands {
@@ -125,8 +156,10 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
             n | m.min(15) << 4 | ch << 8 | (sz / 2) << 9,
             n | cd << 4 | sz << 7 | ch << 10,
             n | oth << 4 | (sz / 2) << 8 | ch << 10,
+            n | act << 4 | (sz / 2) << 9 | ch << 11,
+            n | (rc.hint.saturating_sub(1) as u32) << 4 | (sz / 2).min(3) << 10 | ch << 12,
         ];
-        if s.bit(Cls::Bands, &ctx, n | ch << 4, (k < nb) as u32) == 0 {
+        if s.bit(Cls::Bands, &ctx[..4 + ex + (ex > 0 && rc.hint > 0) as usize], n | ch << 4, (k < nb) as u32) == 0 {
             break;
         }
         k += 1;
@@ -184,8 +217,9 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
                 n | (b as u32) << 4 | cd << 8 | min << 11,
                 n | (b as u32) << 4 | tot.min(15) << 8 | ch << 12,
                 n | rc.nl.max(rc.na).min(15) as u32 * 16 | (b.min(7) as u32) << 8 | min << 11 | ch << 12,
+                n.min(7) | (b as u32) << 3 | act << 7 | ch << 12,
             ];
-            if s.bit(Cls::K, &ctx, (b.min(7) as u32) | n.min(3) << 3 | min << 5, (!dec && kk > v) as u32) == 0 {
+            if s.bit(Cls::K, &ctx[..5 + ex], (b.min(7) as u32) | n.min(3) << 3 | min << 5, (!dec && kk > v) as u32) == 0 {
                 break;
             }
             v += 1;
@@ -217,8 +251,9 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
                     r | qb(rest) << 3 | qb(en - st) << 7 | ch << 11,
                     nu | nv << 2 | nd.min(7) << 4 | r.min(3) << 7 | qb(rest) << 9 | ch << 13,
                     (u.min(7) as u32) | (v.min(7) as u32) << 3 | (dir) << 6 | shape << 9 | sz << 11,
+                    (u.min(7) as u32) | (v.min(7) as u32) << 3 | act << 6 | near.min(3) << 11 | ch << 13,
                 ];
-                let z = s.bit(Cls::Zero, &ctx, qb(rest) | r.min(7) << 4 | ch << 7, (m != 0) as u32);
+                let z = s.bit(Cls::Zero, &ctx[..6 + ex], qb(rest) | r.min(7) << 4 | ch << 7, (m != 0) as u32);
                 if z == 0 {
                     i += 1;
                     continue;
@@ -232,8 +267,9 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
                         n | (b as u32) << 4 | ch << 8,
                         n | near << 4 | ch << 8,
                         n | qb(rest) << 4 | (rem - a).min(7) << 8 | ch << 11,
+                        n | act << 4 | qb(rest).min(7) << 9,
                     ];
-                    if s.bit(Cls::Mag, &ctx, n | ch << 4, (m > a) as u32) == 0 {
+                    if s.bit(Cls::Mag, &ctx[..4 + ex], n | ch << 4, (m > a) as u32) == 0 {
                         break;
                     }
                     a += 1;

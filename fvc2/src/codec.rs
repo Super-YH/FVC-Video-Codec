@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-pub const MAGIC: &[u8; 3] = b"FV4";
+pub const MAGIC: &[u8; 3] = b"FV5";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameType {
@@ -72,13 +72,15 @@ pub struct Config {
     pub pqmf: bool,
     /// 動画: 前後のフレームから作った中間フレームを参照に加える
     pub middle: bool,
+    /// 輪郭の形で係数を選ぶ固定フィルター
+    pub shape: bool,
     /// qp の差: I フレーム、B フレームの階層 1, 2, 3
     pub qp_off: [i32; 6],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 384, cqp_off: 32, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, gop_auto: false, scenecut: false, refs: 4, sb: 0, buffer: true, pqmf: true, middle: true, qp_off: [0; 6] }
+        Config { qp: 384, cqp_off: 32, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, gop_auto: false, scenecut: false, refs: 4, sb: 0, buffer: true, pqmf: true, middle: true, shape: true, qp_off: [0; 6] }
     }
 }
 
@@ -130,6 +132,8 @@ pub struct RefFrame {
     pub small: Plane,
     pub half: [Vec<i16>; 3],
     pub mvs: Arc<Vec<(i16, i16)>>,
+    /// 符号化の要約 (`Units::note`)。後のフレームの文脈に使う
+    pub note: Arc<Vec<u8>>,
     pub mdist: i32,
     /// ブロックバッファーのページか
     pub buf: bool,
@@ -146,7 +150,7 @@ impl RefFrame {
     pub fn buffer(f: &Frame, half: bool) -> Self {
         let r = RefPic::new(f);
         let h = if half { predict::half_planes(&r.p[0]) } else { Default::default() };
-        RefFrame { poc: i32::MIN / 2, small: if half { fast::small(&f.p[0]) } else { Plane::default() }, half: h, r, f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: true, mid: false }
+        RefFrame { poc: i32::MIN / 2, small: if half { fast::small(&f.p[0]) } else { Plane::default() }, half: h, r, f: Frame::new(0, 0), mvs: Default::default(), note: Default::default(), mdist: 0, buf: true, mid: false }
     }
 }
 
@@ -247,7 +251,7 @@ fn write_tree(s: &mut Enc, un: &mut Units, fc: &FrameCtx, dq: &mut i32, n: &Node
                 *dq = code_dq(s, *dq, want);
             }
             let want = (lf.src, lf.blend, lf.lap);
-            code_leaf(s, un, fc, n, lf);
+            code_leaf(s, un, fc, n, lf, &mut |l| l.act);
             debug_assert!(want == (lf.src, lf.blend, lf.lap), "prediction cannot be coded: {want:?}");
             un.fill(n.x, n.y, n.w(), n.h(), unit_of(n, lf));
         }
@@ -281,8 +285,9 @@ fn read_tree(s: &mut Dec, pic: &mut Pic, n: &Node) -> Result<(), String> {
     }
     if sp == Split::None {
         let mut lf = Leaf::default();
-        code_leaf(s, &pic.un, &pic.fc, n, &mut lf);
-        pic.recon(n, &lf);
+        let mut pred = vec![];
+        code_leaf(s, &pic.un, &pic.fc, n, &mut lf, &mut |l| pic.predict_leaf(n, l, &mut pred));
+        pic.recon(n, &lf, pred);
         return Ok(());
     }
     for c in n.children(sp) {
@@ -462,6 +467,8 @@ fn link(un: &mut Units, poc: i32, refs: &[Arc<RefFrame>]) {
     un.mid = refs.iter().position(|r| r.mid).unwrap_or(0) as u8;
     un.tm = refs.iter().take(2 + (un.mid > 0) as usize).filter(|r| r.mdist != 0).min_by_key(|r| (!r.mid, (poc - r.poc).abs())).map(|r| (r.mvs.clone(), r.mdist));
     un.tw = r_width(refs);
+    un.notes = refs.iter().take(2).filter(|r| !r.note.is_empty()).map(|r| r.note.clone()).collect();
+    un.nw = un.w.max(refs.first().map_or(0, |r| pad8(r.f.p[0].w) / 8));
 }
 
 /// 動き場 (16x16 ごと) の横の数。
@@ -562,6 +569,8 @@ struct Side {
     ops: Vec<store::Op>,
     /// 中間フレームを参照に加える
     mid: bool,
+    /// 形で選ぶフィルター (`shape`) を掛ける所
+    shape: crate::shape::Pick,
 }
 
 impl Side {
@@ -588,7 +597,7 @@ impl Side {
             o[0] |= 16;
             store::write(&self.ops, &mut t);
         }
-        o[0] |= (self.mid as u8) << 5;
+        o[0] |= (self.mid as u8) << 5 | (self.shape[0] as u8) << 6 | (self.shape[1] as u8) << 7;
         b.push(o.remove(0));
         b.extend(t);
         ppm::Info { b, blob: o }
@@ -622,6 +631,7 @@ impl Side {
             s.ops = store::read(&i.b, &mut p).ok_or(E)?;
         }
         s.mid = k & 32 != 0;
+        s.shape = [k & 64 != 0, k & 128 != 0];
         Ok(s)
     }
 }
@@ -1009,7 +1019,7 @@ impl Encoder {
             if !intra && page == 0 && is_copy(org, &refs[0].f, cfg.qp) {
                 let head = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..cfg.clone() }, 0, refd, poc - base);
                 let s = &refs[0];
-                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false, mid: false });
+                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), note: Default::default(), mdist: 0, buf: false, mid: false });
                 copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false, tools: false }, refs: vec![], side: Default::default(), sb: SB_VIDEO, learned: vec![], store: None, kind: 0 }));
                 continue;
             }
@@ -1087,7 +1097,7 @@ impl Encoder {
             put_uv(&mut data, h.len());
             data.extend(h);
             let s = &refs[0];
-            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false, mid: false });
+            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), note: Default::default(), mdist: 0, buf: false, mid: false });
             if refd {
                 self.dpb.push(rec.clone(), depth == 0);
             }
@@ -1150,7 +1160,7 @@ impl Encoder {
             enc = Some(e);
         }
         let t = section("filter");
-        let (mut rec, filt, taps) = filtered(d.rec, &d.un, org, qp, cqp, &cfg);
+        let (mut rec, filt, taps, _) = filtered(d.rec, &d.un, org, qp, cqp, &cfg, None);
         let paint = repainted(&mut rec, org, qp, cqp, &cfg);
         drop(t);
         let t = section("reference");
@@ -1161,7 +1171,8 @@ impl Encoder {
         let side = taps.iter().any(|t| t.is_some()).then(|| Side { taps, ..Side::default() }.write(vec![]));
         head[k] |= (side.is_some() as u8) << 6;
         let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
-        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist, buf: false, mid: false });
+        let note = Arc::default();
+        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, note, mdist, buf: false, mid: false });
         if refd {
             self.dpb.push(rec.clone(), depth == 0);
         }
@@ -1201,7 +1212,7 @@ impl Encoder {
 /// 解析の済んだフレームにフィルターを掛け、参照用の画像を作る。
 fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let cqp = chroma_qp(t.qp, cfg);
-    let (mut rec, filt, taps) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
+    let (mut rec, filt, taps, shape) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg, cfg.shape.then_some(t.ty == FrameType::B));
     let st = crate::residual::step(t.qp);
     // 後の GOP まで参照される I / P では、そのフレームに合わせた補正が後の予測の邪魔になるので B だけに使う
     let gains = if cfg.pqmf && t.ty == FrameType::B { pqmf::fit(&mut rec.p[0], &t.org.p[0], t.refs.first().map(|r| &r.f.p[0]), st, lambda(cfg, t.qp)) } else { None };
@@ -1210,6 +1221,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let store = t.store.filter(|_| anchor).map(|s| Arc::new(s.update(&rec, t.refs.first().map(|r| &r.f), t.dst as usize, st, &t.ops)));
     let nref = t.refs.len();
     let (mvs, mdist) = if nref > 0 { (Arc::new(motion_field(&d.un, t.poc, &t.refs)), t.poc - t.refs[0].poc) } else { (Arc::default(), 0) };
+    let note = Arc::new(d.un.note());
     let mut head = frame_header(t.ty, t.qp, &Config { dirtx: false, ..cfg.clone() }, filt, t.refd, t.poc - t.base);
     head[0] |= 1 << 7;
     let sb = sb_size(cfg, d.un.w * 8, d.un.h * 8);
@@ -1224,7 +1236,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     b.extend(&head[2..]);
     head.truncate(1);
     head[0] &= 128 | 3;
-    let side = Side { taps, upd: t.upd, gains, page: t.page, dst: t.dst, ops: t.ops, mid: t.mid }.write(b);
+    let side = Side { taps, upd: t.upd, gains, page: t.page, dst: t.dst, ops: t.ops, mid: t.mid, shape }.write(b);
     let mut learned = vec![];
     if t.ty == FrameType::P && cfg.effort.filt > 0 {
         let y: Vec<&predict::RefPlane> = t.refs.iter().map(|r| &r.r.p[0]).collect();
@@ -1232,7 +1244,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     }
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
-    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist, buf: false, mid: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store, kind: frame_kind(t.ty != FrameType::B, t.refd) }
+    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, note, mdist, buf: false, mid: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store, kind: frame_kind(t.ty != FrameType::B, t.refd) }
 }
 
 /// 縮小画像での、バッファーのページとの差 (画像のばらつきに対する比)。
@@ -1275,30 +1287,31 @@ fn repainted(rec: &mut Frame, org: &Frame, qp: i32, cqp: i32, cfg: &Config) -> b
 }
 
 /// ループフィルターを掛ける。戻り値は (画像, 種類, 線形フィルターの係数)。種類は 0 なし, 1 学習済み, 2 デブロック, 3 デブロックと線形フィルター。
-fn filtered(rec: Frame, un: &Units, org: &Frame, qp: i32, cqp: i32, cfg: &Config) -> (Frame, u8, restore::Taps) {
+fn filtered(rec: Frame, un: &Units, org: &Frame, qp: i32, cqp: i32, cfg: &Config, shape: Option<bool>) -> (Frame, u8, restore::Taps, crate::shape::Pick) {
     let sse = |a: &Frame| -> i64 { (0..3).map(|p| a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
     match cfg.filter {
         1 => {
             if let Some(f) = crate::filter::apply(&rec, un, qp) {
                 if sse(&f) < sse(&rec) {
-                    return (f, 1, [None; 3]);
+                    return (f, 1, [None; 3], [false; 2]);
                 }
             }
-            (rec, 0, [None; 3])
+            (rec, 0, [None; 3], [false; 2])
         }
-        0 => (rec, 0, [None; 3]),
+        0 => (rec, 0, [None; 3], [false; 2]),
         k => {
             let mut f = rec;
             fast::deblock(&mut f, un, qp, cqp);
+            let on = shape.map_or([false; 2], |b| crate::shape::fit(&mut f.p[0], &org.p[0], un, crate::residual::step(qp), b));
             if k == 3 {
                 let l = lambda(cfg, qp);
                 let t = restore::fit(&f, org, [l; 3]);
                 if t.iter().any(|t| t.is_some()) {
                     restore::apply(&mut f, &t);
-                    return (f, 3, t);
+                    return (f, 3, t, on);
                 }
             }
-            (f, 2, [None; 3])
+            (f, 2, [None; 3], on)
         }
     }
 }
@@ -1364,7 +1377,7 @@ pub struct Decoder<'a> {
 impl<'a> Decoder<'a> {
     pub fn new(d: &'a [u8]) -> Result<Self, String> {
         if !d.starts_with(MAGIC) {
-            return Err(if d.starts_with(b"FV2") || d.starts_with(b"FV3") { "made by an older FVC2 version, please use that version to decode it" } else { "not an FVC2 file" }.into());
+            return Err(if [b"FV2", b"FV3", b"FV4"].iter().any(|m| d.starts_with(*m)) { "made by an older FVC2 version, please use that version to decode it" } else { "not an FVC2 file" }.into());
         }
         let mut p = MAGIC.len();
         let (w, h) = (get_uv(d, &mut p)?, get_uv(d, &mut p)?);
@@ -1452,7 +1465,7 @@ impl<'a> Decoder<'a> {
         }
         let mut filters = 0;
         let rf = if hd.ty == FrameType::Copy {
-            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), mdist: 0, buf: false, mid: false }
+            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), note: Default::default(), mdist: 0, buf: false, mid: false }
         } else {
             let (w, h) = (pad8(self.w), pad8(self.h));
             let (mut s, side) = match info {
@@ -1489,8 +1502,9 @@ impl<'a> Decoder<'a> {
             }
             let Pic { rec, un, .. } = pic;
             let (mvs, mdist) = if un.warp && !intra { (Arc::new(motion_field(&un, poc, &refs)), poc - refs[0].poc) } else { (Arc::default(), 0) };
+            let note = if un.warp { Arc::new(un.note()) } else { Arc::default() };
             self.model = Some(s.m);
-            let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp, &side.taps).ok_or("unsupported filter")?;
+            let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp, (side.shape, hd.ty == FrameType::B), &side.taps).ok_or("unsupported filter")?;
             let mut f = f;
             let st = crate::residual::step(hd.qp);
             let prev = refs.first().filter(|r| !r.buf);
@@ -1507,7 +1521,7 @@ impl<'a> Decoder<'a> {
                 };
                 self.store = Some(Arc::new(s.update(&f, prev.map(|r| &r.f), side.dst as usize, st, &side.ops)));
             }
-            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist, buf: false, mid: false }
+            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, note, mdist, buf: false, mid: false }
         };
         self.log.push(FrameInfo { ty: hd.ty, poc, qp: hd.qp, filter: hd.filt, refd: hd.refd, bytes: b.len(), filters, sb: if hd.ty == FrameType::Copy { 0 } else { 1 << hd.sb } });
         let rf = Arc::new(rf);

@@ -3,23 +3,23 @@ use crate::fast::par_chunks;
 use crate::frame::{Frame, Plane, MAXV};
 
 /// 半径 3 の菱形の片側。反対側は同じ係数を使う。(dy, dx)
-const TAPS: [(i32, i32); 12] = [(0, 1), (0, 2), (0, 3), (1, -2), (1, -1), (1, 0), (1, 1), (1, 2), (2, -1), (2, 0), (2, 1), (3, 0)];
-const N: usize = TAPS.len();
+pub const TAPS: [(i32, i32); 12] = [(0, 1), (0, 2), (0, 3), (1, -2), (1, -1), (1, 0), (1, 1), (1, 2), (2, -1), (2, 0), (2, 1), (3, 0)];
+pub const N: usize = TAPS.len();
 /// 係数の小数ビット数と、値の範囲
 const Q: i32 = 7;
 const LIM: i32 = 63;
-const R: usize = 3;
+pub const R: usize = 3;
 
 /// 面ごとの係数 (1/128 単位)。None なら掛けない。
 pub type Taps = [Option<[i8; N]>; 3];
 
 /// 端を延長した平面。
-struct Padded {
-    s: usize,
-    v: Vec<i16>,
+pub struct Padded {
+    pub s: usize,
+    pub v: Vec<i16>,
 }
 
-fn pad(p: &Plane) -> Padded {
+pub fn pad(p: &Plane) -> Padded {
     let s = p.w + 2 * R;
     let mut v = Vec::with_capacity(s * (p.h + 2 * R));
     for y in 0..p.h + 2 * R {
@@ -172,7 +172,7 @@ pub fn fit(f: &Frame, org: &Frame, lam: [f32; 3]) -> Taps {
 }
 
 /// 正定値の連立方程式 (コレスキー分解)。
-fn solve(mut a: [f64; N * N], mut b: [f64; N], reg: f64) -> Option<[f64; N]> {
+pub fn solve(mut a: [f64; N * N], mut b: [f64; N], reg: f64) -> Option<[f64; N]> {
     for i in 0..N {
         a[i * N + i] += reg;
     }

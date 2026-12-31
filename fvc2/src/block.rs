@@ -107,13 +107,23 @@ impl<'a> Pic<'a> {
         }
     }
 
+    /// 参照元 2 つを合わせる。過去と未来の等しい距離のフレームなら、残る動きのずれを直しながら平均する。
+    fn join(&self, pl: usize, w: usize, src: &[Src; 2], blend: u8, a: &mut [i32], b: &[i32]) {
+        let d = src.map(|s| if s.mode == MODE_INTER { self.un.dist[s.rf as usize % MAX_REFS] } else { 0 });
+        if pl == 0 && blend == 1 && self.un.warp && d[0] != 0 && d[0] == -d[1] {
+            predict::meet(a, b, w);
+        } else {
+            mix(a, b, blend);
+        }
+    }
+
     /// 参照元の重み付き和。
     fn weighted(&self, pl: usize, n: &Node, lf: &Leaf, out: &mut Vec<i32>) {
         self.source(pl, n, lf.src[0], None, out);
         if lf.blend > 0 {
             let mut b = vec![];
             self.source(pl, n, lf.src[1], None, &mut b);
-            mix(out, &b, lf.blend);
+            self.join(pl, n.w(), &lf.src, lf.blend, out, &b);
         }
         if lf.lap > 0 {
             self.overlap(pl, n, out);
@@ -206,10 +216,22 @@ impl<'a> Pic<'a> {
         }
     }
 
-    /// 葉を復元する (復号器と、符号器の最終経路)。
-    pub fn recon(&mut self, n: &Node, lf: &Leaf) {
-        let mut pred = vec![];
-        self.weighted(0, n, lf, &mut pred);
+    /// 予測画像 (輝度) と、その模様。
+    pub fn predict_leaf(&self, n: &Node, lf: &Leaf, p: &mut Vec<i32>) -> u8 {
+        self.weighted(0, n, lf, p);
+        self.activity(n, p)
+    }
+
+    /// 残差の文脈に使う予測画像の模様。ブロックごとの qp の差は、残差がなければ送らないので使わない。
+    pub fn activity(&self, n: &Node, p: &[i32]) -> u8 {
+        if self.fc.ktx { residual::activity(p, n.w(), n.h(), residual::step(self.qp)) } else { 0 }
+    }
+
+    /// 葉を復元する。`pred`: 輝度の予測。空なら求める
+    pub fn recon(&mut self, n: &Node, lf: &Leaf, mut pred: Vec<i32>) {
+        if pred.is_empty() {
+            self.weighted(0, n, lf, &mut pred);
+        }
         for l in &lf.lines {
             line::draw(l, n.w(), n.h(), self.step(0), &mut pred);
         }
@@ -427,12 +449,13 @@ impl Search<'_, '_> {
     }
 
     /// 学習した基底も含めて変換を選び、量子化する。戻り値は (J (予測のビットを除く), 量子化の結果, 変換の番号)。
-    fn choose_tx(&self, n: &Node, mode: u8, res: &[i32], e: f32) -> (f32, residual::Quantized, u8) {
+    fn choose_tx(&self, n: &Node, mode: u8, act: u8, res: &[i32], e: f32) -> (f32, residual::Quantized, u8) {
         let (w, h) = (n.w(), n.h());
         let (st, lam) = (self.pic.step(0), self.lambda);
         let mut rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
         rc.ktx = transform::learned_ok(w, h);
         rc.tools = self.pic.fc.tools;
+        rc.act = act;
         if !rc.ktx || e < lam * 12.0 {
             let mut c = vec![];
             transform::forward(0, w, h, res, &mut c);
@@ -489,7 +512,7 @@ impl Search<'_, '_> {
             line::draw(&l, w, h, st, &mut p);
             let mut r2 = vec![];
             let e2 = self.residual(0, n, &p, &mut r2);
-            let (j2, q, tx) = self.requant(n, mode, &r2, e2, lf.tx);
+            let (j2, q, tx) = self.requant(n, mode, lf.act, &r2, e2, lf.tx);
             if j2 + lam * (b + 3.0) >= jr {
                 lf.lines.pop();
                 break;
@@ -504,6 +527,7 @@ impl Search<'_, '_> {
         let mut rc = res_ctx(&self.pic.un, n, 0, mode, lf.tx, 0);
         rc.ktx = self.pic.fc.ktx && transform::learned_ok(w, h);
         rc.tools = true;
+        rc.act = lf.act;
         let bits = |q: &mut [i32], tool: u8| {
             let mut s = Cost { m: self.m, c: 0.0 };
             residual::code(&mut s, w, h, &residual::ResCtx { tool, ..rc }, q);
@@ -566,9 +590,9 @@ impl Search<'_, '_> {
     }
 
     /// 予測の変わったブロックの量子化。動画は変換も選び直す。
-    fn requant(&self, n: &Node, mode: u8, res: &[i32], e: f32, tx: u8) -> (f32, residual::Quantized, u8) {
+    fn requant(&self, n: &Node, mode: u8, act: u8, res: &[i32], e: f32, tx: u8) -> (f32, residual::Quantized, u8) {
         if self.pic.fc.ktx {
-            return self.choose_tx(n, mode, res, e);
+            return self.choose_tx(n, mode, act, res, e);
         }
         let (w, h, lam) = (n.w(), n.h(), self.lambda);
         let mut c = vec![];
@@ -786,10 +810,11 @@ impl Search<'_, '_> {
             let (mode, p, mb) = (cd.src[0].mode, &cd.p, cd.bits);
             let e = self.residual(0, n, p, &mut res);
             if self.pic.fc.ktx {
-                let (j, q, tx) = self.choose_tx(n, mode, &res, e);
+                let act = self.pic.activity(n, p);
+                let (j, q, tx) = self.choose_tx(n, mode, act, &res, e);
                 let j = j + lam * mb;
                 if best.as_ref().is_none_or(|b| j < b.0) {
-                    best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
+                    best = Some((j, Leaf { act, src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
                 }
                 continue;
             }
@@ -845,7 +870,7 @@ impl Search<'_, '_> {
                 let e = self.residual(pl, n, &p, &mut res);
                 transform::forward(0, w / 2, h / 2, &res, &mut c);
                 let ec = residual::energy(&c);
-                let rc = res_ctx(&self.pic.un, n, pl, lf.src[0].mode, 0, other);
+                let rc = residual::ResCtx { act: lf.act, ..res_ctx(&self.pic.un, n, pl, lf.src[0].mode, 0, other) };
                 let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / wc);
                 jc += wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
                 other = if pl == 1 { q.nb as u8 + 1 } else { 0 };
@@ -1175,10 +1200,11 @@ impl Search<'_, '_> {
         for (ci, cd) in cand.iter().enumerate() {
             let mode = cd.src[0].mode;
             let e = self.residual(0, n, &cd.p, &mut res);
-            let (j, q, tx) = self.choose_tx(n, mode, &res, e);
+            let act = self.pic.activity(n, &cd.p);
+            let (j, q, tx) = self.choose_tx(n, mode, act, &res, e);
             let j = j + lam * cd.bits;
             if best.as_ref().is_none_or(|b| j < b.0) {
-                best = Some((j, Leaf { src: cd.src, blend: cd.blend, lap: cd.lap, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
+                best = Some((j, Leaf { act, src: cd.src, blend: cd.blend, lap: cd.lap, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
             }
         }
         let (mut j, mut lf, ci) = best.unwrap();
@@ -1205,7 +1231,7 @@ impl Search<'_, '_> {
             let e = self.residual(pl, n, &bc.2[pl - 1], &mut res);
             transform::forward(0, w / 2, h / 2, &res, &mut c);
             let ec = residual::energy(&c);
-            let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
+            let rc = residual::ResCtx { act: lf.act, ..res_ctx(&self.pic.un, n, pl, mode, 0, other) };
             let wc = self.color_weight(n);
             let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / wc);
             j += wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;

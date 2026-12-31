@@ -304,11 +304,11 @@ impl RefPic {
 
 /// 同じ関数を AVX2 用にも作り、実行時に選ぶ (整数演算なので結果は同じ)。
 macro_rules! simd {
-    ($(#[$m:meta])* pub fn $name:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $b:block) => {
+    ($(#[$m:meta])* $v:vis fn $name:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $b:block) => {
         $(#[$m])*
         #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub fn $name($($a: $t),*) $(-> $r)? {
+        $v fn $name($($a: $t),*) $(-> $r)? {
             #[inline(always)]
             fn body($($a: $t),*) $(-> $r)? $b
             #[cfg(target_arch = "x86_64")]
@@ -666,4 +666,113 @@ pub fn flow(mv: (i32, i32), p: &[i16; 6], dx: i32, dy: i32) -> (i32, i32) {
         (mv.0 << 14) + ((p[0] as i32 * dx + p[1] as i32 * dy) << 6) + k * dx,
         (mv.1 << 14) + ((p[2] as i32 * dx + p[3] as i32 * dy) << 6) + k * dy,
     )
+}
+
+simd! {
+/// 横の行 `r` と上下の行 `a`、`b` から、傾きの 2 倍を求める (端は延長)。
+fn slope(r: &[i32], a: &[i32], b: &[i32], gx: &mut [i32], gy: &mut [i32]) {
+    let w = r.len();
+    for (g, v) in gx[1..w - 1].iter_mut().zip(r.windows(3)) {
+        *g = v[2] - v[0];
+    }
+    gx[0] = r[1] - r[0];
+    gx[w - 1] = r[w - 1] - r[w - 2];
+    for ((g, a), b) in gy.iter_mut().zip(a).zip(b) {
+        *g = b - a;
+    }
+}
+}
+
+simd! {
+/// 4 行分の、4x4 ごとの積和 [xx, xy, yy, xd, yd]。
+fn cells(x: &[i32], y: &[i32], d: &[i32], w: usize, o: &mut [[i32; 5]]) {
+    for ((x, y), d) in x.chunks_exact(w).zip(y.chunks_exact(w)).zip(d.chunks_exact(w)) {
+        for (k, o) in o.iter_mut().enumerate() {
+            let (x, y, d) = (&x[k * 4..][..4], &y[k * 4..][..4], &d[k * 4..][..4]);
+            for i in 0..4 {
+                // 10 ビットの傾きの和は 13 ビット。i32 に収まるように抑える
+                let (x, y, d) = (x[i].clamp(-1023, 1023), y[i].clamp(-1023, 1023), d[i].clamp(-1023, 1023));
+                o[0] += x * x;
+                o[1] += x * y;
+                o[2] += y * y;
+                o[3] += x * d;
+                o[4] += y * d;
+            }
+        }
+    }
+}
+}
+
+/// 時間で反対側にある 2 枚の予測の平均。送った動きに残る小さなずれを、4x4 ごとに両者の差と傾きから求めて直す。
+/// `a` に結果を入れる。
+pub fn meet(a: &mut [i32], b: &[i32], w: usize) {
+    let h = a.len() / w;
+    let n = w * h;
+    let mut g = vec![0i32; n * 7];
+    let (g0, r) = g.split_at_mut(2 * n);
+    let (g1, r) = r.split_at_mut(2 * n);
+    let (gs, d) = r.split_at_mut(2 * n);
+    for (p, g) in [(&*a, &mut *g0), (b, &mut *g1)] {
+        let (gx, gy) = g.split_at_mut(n);
+        for y in 0..h {
+            let row = |y: usize| &p[y * w..][..w];
+            slope(row(y), row(y.saturating_sub(1)), row((y + 1).min(h - 1)), &mut gx[y * w..][..w], &mut gy[y * w..][..w]);
+        }
+    }
+    gs.iter_mut().zip(&*g0).zip(&*g1).for_each(|((s, a), b)| *s = (a + b) >> 1);
+    d.iter_mut().zip(b).zip(&*a).for_each(|((d, b), a)| *d = b - a);
+    let (cw, ch) = (w / 4, h / 4);
+    let mut c = vec![[0i32; 5]; cw * ch];
+    for (y, c) in c.chunks_exact_mut(cw).enumerate() {
+        let o = y * 4 * w;
+        cells(&gs[o..][..4 * w], &gs[n + o..][..4 * w], &d[o..][..4 * w], w, c);
+    }
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let mut s = [0i64; 5];
+            for y in cy.saturating_sub(1)..(cy + 2).min(ch) {
+                for x in cx.saturating_sub(1)..(cx + 2).min(cw) {
+                    for (s, c) in s.iter_mut().zip(&c[y * cw + x]) {
+                        *s += *c as i64;
+                    }
+                }
+            }
+            // gs は 1 画素あたりの傾きの 2 倍 (両側の平均の 2 倍 = 和)。v: 1/64 画素
+            let reg = 9 * 16 * REG;
+            let (xx, yy) = (s[0] + reg, s[2] + reg);
+            let det = xx * yy - s[1] * s[1];
+            let v = |p: i64| (p * 64 / det).clamp(-LIM_V, LIM_V) as i32;
+            let (vx, vy) = (v(s[3] * yy - s[4] * s[1]), v(s[4] * xx - s[3] * s[1]));
+            for y in cy * 4..cy * 4 + 4 {
+                for i in y * w + cx * 4..y * w + cx * 4 + 4 {
+                    // a + v g0 と b - v g1 の平均。g は傾きの 2 倍。
+                    // 一次の補正は、単純な平均の誤差 (二階微分の項) と同じ量だけ行き過ぎるので、半分にして打ち消す
+                    let k = vx * (g0[i] - g1[i]) + vy * (g0[n + i] - g1[n + i]);
+                    a[i] = (a[i] + b[i] + 1 + ((k + 128) >> 8)) >> 1;
+                }
+            }
+        }
+    }
+}
+/// 揺れを抑える、傾きの二乗への加算
+const REG: i64 = 24;
+/// ずれの上限 (1/64 画素)
+const LIM_V: i64 = 32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn meet_aligns_opposite_shifts() {
+        // 同じ模様が左右へ 1/4 画素ずつずれた 2 枚から、ずれのない模様に近づく
+        let (w, h) = (32, 16);
+        let f = |s: f32| -> Vec<i32> { (0..w * h).map(|i| (512.0 + 300.0 * ((((i % w) as f32 + s) * 0.7).sin())) as i32).collect() };
+        let (o, a, b) = (f(0.0), f(0.25), f(-0.25));
+        let err = |p: &[i32]| p.iter().zip(&o).map(|(a, b)| (a - b).pow(2)).sum::<i32>();
+        let mut m = a.clone();
+        crate::block::mix(&mut m, &b, 1);
+        let mut r = a;
+        meet(&mut r, &b, w);
+        assert!(err(&r) * 2 < err(&m), "{} {}", err(&r), err(&m));
+    }
 }

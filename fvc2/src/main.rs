@@ -36,6 +36,7 @@ Video:
   --sb N               superblock size 64 | 128 | 256 | auto (128 above 640x480)
   --tools LIST         all | none | any of e8,tns,band,line (default all from medium up)
   --no-buffer          do not keep blocks in the block buffer (returning scenes/background)
+  --no-shape           no loop filter with coefficients chosen by local edge shape
   --no-middle          no motion-interpolated middle frame as an extra reference
   --no-pqmf            no in-loop correction of the PQMF band images
   --no-scenecut        do not detect scene cuts (a cut switches the block buffer page)
@@ -74,6 +75,7 @@ fn run() -> R<()> {
         "enc" => enc(&a[1..]),
         "dec" => dec(&a[1..]),
         "info" if a.len() == 2 => info(&a[1]),
+        "train-shape" if a.len() >= 3 => train_shape(&a[1], &a[2..]),
         "train" if a.len() >= 3 => train(&a[1], &a[2..]),
         "traces" if a.len() >= 3 => traces(&a[1], &a[2..]),
         "dump" if a.len() >= 3 => dump(&a[1], &a[2..]),
@@ -97,6 +99,7 @@ struct Opt {
     no_buffer: bool,
     no_pqmf: bool,
     no_middle: bool,
+    no_shape: bool,
     gop_auto: bool,
     refs: Option<usize>,
     tools: Option<u8>,
@@ -188,6 +191,7 @@ fn opts(a: &[String]) -> R<Opt> {
             }
             "--no-buffer" => o.no_buffer = true,
             "--no-middle" => o.no_middle = true,
+            "--no-shape" => o.no_shape = true,
             "--no-pqmf" => o.no_pqmf = true,
             "--no-scenecut" => o.no_scenecut = true,
             "--target-bytes" => o.target = Some(num(k, v()?)?),
@@ -245,6 +249,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         buffer: !o.no_buffer,
         pqmf: !o.no_pqmf,
         middle: !o.no_middle && !effort.fast,
+        shape: !o.no_shape && !effort.fast,
         gop_auto: video && (o.gop_auto || o.gop.is_none() && !effort.fast),
         scenecut: video && !o.no_scenecut,
         rd: fast.is_some() && !effort.fast,
@@ -642,7 +647,7 @@ fn traces(out: &str, a: &[String]) -> R<()> {
                 let (mut i, mut n) = (0, 0);
                 let mut b: Vec<u16> = vec![];
                 while i < t.len() && n < cap {
-                    let l = 1 + fvc2::entropy::CLASSES[(t[i] & 255) as usize].0.len();
+                    let l = 1 + (t[i] >> 11 & 7) as usize;
                     b.push((t[i] & 0xffff) as u16);
                     b.push((t[i] >> 16) as u16);
                     b.extend(t[i + 1..i + l].iter().map(|&x| x as u16));
@@ -656,6 +661,25 @@ fn traces(out: &str, a: &[String]) -> R<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// 動画を実際に符号化し、ループフィルター (`shape`) の係数を最小二乗で求める。
+fn train_shape(out: &str, a: &[String]) -> R<()> {
+    let o = opts(a)?;
+    let vq = env_list("FVC2_VQPS", &[432, 512, 592, 672]);
+    *fvc2::shape::STATS.lock().unwrap() = Some(Default::default());
+    parallel(o.pos.len(), |k| {
+        let mut y = Y4m::open(BufReader::new(File::open(&o.pos[k]).unwrap())).unwrap();
+        let mut e = Encoder::new(y.w, y.h, config(&Opt { preset: Some("fast".into()), qp: Some(vq[k % vq.len()]), no_shape: o.no_shape, ..Opt::default() }, true).0);
+        for _ in 0..o.frames.unwrap_or(17) {
+            let Some(f) = y.next().unwrap() else { break };
+            e.push(&f);
+        }
+        e.flush();
+    });
+    let s = fvc2::shape::STATS.lock().unwrap().take().unwrap();
+    std::fs::write(out, fvc2::shape::learn(&s))?;
     Ok(())
 }
 
@@ -701,6 +725,9 @@ fn train(out: &str, a: &[String]) -> R<()> {
         let mut all: Vec<&(fvc2::entropy::Trace, f64)> = res.iter().flatten().collect();
         let mut s = 1u64;
         let mut m = Model::blank();
+        if jobs.iter().any(|j| j.0.ends_with(".y4m")) {
+            m.set_dual();
+        }
         for (lr, split) in [(24, false), (8, false), (4, true)] {
             for i in (1..all.len()).rev() {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

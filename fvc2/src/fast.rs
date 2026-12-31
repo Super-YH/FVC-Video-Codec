@@ -727,7 +727,7 @@ impl Ctx<'_> {
         }
         transform::forward(0, w, h, &t.res, &mut t.c);
         if self.c.rdoq {
-            let rc = ResCtx { chroma: pl > 0, nl: 15, na: 15, cls: 4, other: 0, dir: 0, ktx: false, tools: false, tool: 0 };
+            let rc = ResCtx { chroma: pl > 0, nl: 15, na: 15, cls: 4, other: 0, dir: 0, ktx: false, tools: false, tool: 0, act: 0, hint: 0 };
             let q = quantize(self.fz, w, h, &rc, &t.c, self.st[pl], self.lam * 0.8);
             if q.nb == 0 {
                 return (q.q, false);
@@ -1148,14 +1148,17 @@ fn edge_scalar(r: [&mut [i16; 1]; 6], lim: i32) {
     }
 }
 
-/// フィルターの種類: 0 = なし, 1 = 学習済み, 2 = 軽いデブロック。
-pub fn apply_filter(kind: u8, f: Frame, un: &Units, qp: i32, cqp: i32, taps: &crate::restore::Taps) -> Option<Frame> {
+/// フィルターの種類: 0 = なし, 1 = 学習済み, 2 = 軽いデブロック。`shape`: 形で選ぶフィルターを掛ける所と、B フレームか
+pub fn apply_filter(kind: u8, f: Frame, un: &Units, qp: i32, cqp: i32, shape: (crate::shape::Pick, bool), taps: &crate::restore::Taps) -> Option<Frame> {
     match kind {
         0 => Some(f),
         1 => filter::apply(&f, un, qp),
         2 | 3 => {
             let mut f = f;
             deblock(&mut f, un, qp, cqp);
+            if shape.0 != [false; 2] {
+                crate::shape::apply(&mut f.p[0], un, step(qp), shape.1, shape.0);
+            }
             if kind == 3 {
                 crate::restore::apply(&mut f, taps);
             }
@@ -1240,7 +1243,7 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
             .map(|(p, f)| {
                 s.spawn(move || {
                     let r = predict::RefPic::new(f);
-                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: false, mid: false })
+                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), note: Default::default(), mdist: 0, buf: false, mid: false })
                 })
             })
             .collect();

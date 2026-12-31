@@ -17,6 +17,7 @@ pub mod prof;
 pub mod repaint;
 pub mod residual;
 pub mod restore;
+pub mod shape;
 pub mod store;
 pub mod tools;
 pub mod transform;

@@ -51,6 +51,8 @@ pub const CLASSES: &[(&[usize], usize)] = &[
     (&[4096, 4096, 4096], 32),                // Lattice
     (&[1024, 1024], 16),                      // Line
 ];
+/// 動画だけで使う追加の文脈 (種類、大きさ)。静止画の学習済みの表と並びが合うように、すべての後に置く
+const EXTRA: &[(Cls, usize)] = &[(Cls::Bands, 4096), (Cls::K, 8192), (Cls::Zero, 16384), (Cls::Mag, 4096), (Cls::Bands, 8192), (Cls::Split, 16384), (Cls::Inter, 16384), (Cls::Blend, 1024), (Cls::Filt, 1024)];
 const MAX_IN: usize = 7;
 
 struct Tab {
@@ -117,7 +119,12 @@ const KINDS: usize = 3;
 pub struct Model {
     p: Vec<u16>,
     n: Vec<u8>,
+    /// 前半は構文の指定 (`sel`) で、後半は 3 番目の文脈で選ぶ重み
     w: Vec<i32>,
+    /// 速く適応する確率 (動画)
+    q: Vec<u16>,
+    /// 動画: 2 組の重みと、速さの違う 2 つの確率を使う
+    dual: bool,
     base: Vec<([usize; MAX_IN], usize)>,
     pub limit: u8,
     /// 混合の重みの学習率 (1/4)
@@ -148,7 +155,15 @@ impl Model {
                 }
             }
         }
-        Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 24, kind: 0, side: Default::default() }
+        let mut more = [0; CLASSES.len()];
+        for &(c, s) in EXTRA {
+            let c = c as usize;
+            base[c].0[CLASSES[c].0.len() + more[c]] = np;
+            more[c] += 1;
+            np += s;
+        }
+        w.extend_from_within(..);
+        Model { q: vec![32768; np], dual: false, p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 24, kind: 0, side: Default::default() }
     }
 
     /// 組み込みの事前学習済み状態 (静止画用)。
@@ -181,9 +196,10 @@ impl Model {
 
     /// 動画: 1 つの動画の中で多くの観測が続くので、確率も重みもゆっくり適応させる。
     pub fn set_video(&mut self) {
-        let k: Vec<i32> = std::env::var("KN").map_or(vec![], |v| v.split(',').filter_map(|v| v.parse().ok()).collect());
         self.limit = 250;
-        self.lr = k.first().copied().unwrap_or(4);
+        self.lr = 4;
+        self.dual = true;
+        self.q.clone_from(&self.p);
         self.n.iter_mut().for_each(|n| *n = (*n).min(80));
     }
 
@@ -276,8 +292,20 @@ impl Model {
         let (b, wb) = &self.base[cls as usize];
         let wi = wb + (sel as usize * KINDS + self.kind) * MAX_IN;
         let mut s = 0i64;
+        if self.dual {
+            let k = self.second(cls, ctx);
+            for (i, &c) in ctx.iter().enumerate() {
+                debug_assert!((c as usize) < CLASSES[cls as usize].0.get(i).copied().unwrap_or(16384), "{cls:?} ctx {i} = {c}");
+                let j = b[i] + c as usize;
+                let v = t.stretch[(self.p[j] as usize + self.q[j] as usize) >> 5] as i32 * t.conf[self.n[j] as usize];
+                st[i] = v;
+                s += v as i64 * (self.w[wi + i] + self.w[k + i]) as i64;
+            }
+            let x = ((s >> 25) as i32).clamp(-2047, 2047);
+            return (wi, t.squash[(x + 2048) as usize] as u32);
+        }
         for (i, &c) in ctx.iter().enumerate() {
-            debug_assert!((c as usize) < CLASSES[cls as usize].0[i], "{cls:?} ctx {i} = {c}");
+            debug_assert!((c as usize) < CLASSES[cls as usize].0.get(i).copied().unwrap_or(16384), "{cls:?} ctx {i} = {c}");
             let j = b[i] + c as usize;
             let v = t.stretch[(self.p[j] >> 4) as usize] as i32 * t.conf[self.n[j] as usize];
             st[i] = v;
@@ -285,6 +313,12 @@ impl Model {
         }
         let x = ((s >> 24) as i32).clamp(-2047, 2047);
         (wi, t.squash[(x + 2048) as usize] as u32)
+    }
+
+    /// 2 組目の重みの位置。
+    #[inline]
+    fn second(&self, cls: Cls, ctx: &[u32]) -> usize {
+        second(self.base[cls as usize].1, cls, ctx, self.kind) + self.w.len() / 2
     }
 
     /// ビット 1 の確率 (16 ビット)。
@@ -299,18 +333,31 @@ impl Model {
         let t = tab();
         let err = (v << 16) as i32 - p as i32;
         let b = self.base[cls as usize].0;
+        let k = self.second(cls, ctx);
         for (i, &c) in ctx.iter().enumerate() {
             let j = b[i] + c as usize;
-            self.w[wi + i] += ((st[i] as i64 * err as i64 * self.lr as i64) >> 24) as i32;
+            let dw = ((st[i] as i64 * err as i64 * self.lr as i64) >> 24) as i32;
+            self.w[wi + i] += dw;
             let q = self.p[j] as i32;
             let n = self.n[j];
             let tgt = if v != 0 { 65535 } else { 0 };
+            if self.dual {
+                self.w[k + i] += dw;
+                let f = self.q[j] as i32;
+                self.q[j] = (f + (((tgt - f) as i64 * t.rate[n.min(16) as usize] as i64) >> 16) as i32).clamp(16, 65519) as u16;
+            }
             self.p[j] = (q + (((tgt - q) as i64 * t.rate[n as usize] as i64) >> 16) as i32).clamp(16, 65519) as u16;
             if n < self.limit {
                 self.n[j] = n + 1;
             }
         }
     }
+}
+
+/// 3 番目 (なければ最後) の文脈で選ぶ重みの、前半の並びでの位置。
+#[inline]
+fn second(base: usize, cls: Cls, ctx: &[u32], kind: usize) -> usize {
+    base + (ctx[2.min(ctx.len() - 1)] as usize % CLASSES[cls as usize].1 * KINDS + kind) * MAX_IN
 }
 
 /// 構文の入出力。符号化・復号・符号量推定を同じ構文関数で行う。
@@ -461,6 +508,7 @@ fn cost_of(p: u32, v: u32) -> f32 {
 pub struct Frozen {
     sv: Arc<Vec<i32>>,
     w: Arc<Vec<i32>>,
+    dual: bool,
     kind: usize,
     base: Vec<([usize; MAX_IN], usize)>,
     /// logit + 2048 -> 値 1 / 値 0 のビット数
@@ -472,7 +520,8 @@ impl Frozen {
         let t = tab();
         Frozen {
             kind: m.kind,
-            sv: Arc::new(m.p.iter().zip(&m.n).map(|(&p, &n)| t.stretch[(p >> 4) as usize] as i32 * t.conf[n as usize]).collect()),
+            dual: m.dual,
+            sv: Arc::new(m.p.iter().zip(&m.q).zip(&m.n).map(|((&p, &q), &n)| t.stretch[if m.dual { (p as usize + q as usize) >> 5 } else { p as usize >> 4 }] as i32 * t.conf[n as usize]).collect()),
             w: Arc::new(m.w.clone()),
             base: m.base.clone(),
             bits: t.squash.iter().map(|&p| [cost_of(p as u32, 0), cost_of(p as u32, 1)]).collect(),
@@ -492,6 +541,13 @@ impl Frozen {
         let (b, wb) = &self.base[cls as usize];
         let w = &self.w[wb + (sel as usize * KINDS + self.kind) * MAX_IN..][..MAX_IN];
         let mut s = 0i64;
+        if self.dual {
+            let w2 = &self.w[self.w.len() / 2 + second(*wb, cls, ctx, self.kind)..][..MAX_IN];
+            for (((&c, b), w), w2) in ctx.iter().zip(b).zip(w).zip(w2) {
+                s += self.sv[b + c as usize] as i64 * (w + w2) as i64;
+            }
+            return self.bits[(((s >> 25) as i32).clamp(-2047, 2047) + 2048) as usize & 4095];
+        }
         for ((&c, b), w) in ctx.iter().zip(b).zip(w) {
             s += self.sv[b + c as usize] as i64 * *w as i64;
         }
@@ -524,12 +580,12 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// (種類 | 値 << 8 | フレームの種類 << 9 | 選択 << 16), 文脈... の並び
+    /// (種類 | 値 << 8 | フレームの種類 << 9 | 文脈の数 << 11 | 選択 << 16), 文脈... の並び
     pub fn words(&self) -> &[u32] {
         &self.v
     }
     fn push(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32, kind: usize) {
-        self.v.push((cls as u32) | v << 8 | (kind as u32) << 9 | sel << 16);
+        self.v.push((cls as u32) | v << 8 | (kind as u32) << 9 | (ctx.len() as u32) << 11 | sel << 16);
         self.v.extend(ctx);
     }
 }
@@ -543,13 +599,18 @@ impl Model {
         }
     }
 
+    /// 動画用の学習を始める (2 組の重み)。
+    pub fn set_dual(&mut self) {
+        self.dual = true;
+    }
+
     /// `split`: 重みをフレームの種類ごとに学習する。
     pub fn replay(&mut self, t: &Trace, split: bool) {
         let mut i = 0;
         while i < t.v.len() {
             let h = t.v[i];
             let cls = ALL[(h & 255) as usize];
-            let n = CLASSES[cls as usize].0.len();
+            let n = (h >> 11 & 7) as usize;
             let ctx = &t.v[i + 1..i + 1 + n];
             self.kind = if split { (h >> 9 & 3) as usize } else { 0 };
             let mut st = [0; MAX_IN];
