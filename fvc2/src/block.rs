@@ -94,6 +94,62 @@ impl<'a> Pic<'a> {
             self.source(pl, n, lf.src[1], None, &mut b);
             mix(out, &b, lf.blend);
         }
+        if lf.lap > 0 {
+            self.overlap(pl, n, out);
+        }
+    }
+
+    /// 上と左のブロックの動きで作った予測を、縁から中央へ弱めながら混ぜる。
+    fn overlap(&self, pl: usize, n: &Node, out: &mut [i32]) {
+        let c = (pl > 0) as usize;
+        let (w, h) = (n.w() >> c, n.h() >> c);
+        let mut t = vec![];
+        for left in [false, true] {
+            let (len, dep) = if left { (n.h() / 8, n.w()) } else { (n.w() / 8, n.h()) };
+            let ov = (dep / 2).min(16) >> c;
+            let get = |i: usize| {
+                let (x, y) = if left { (n.x as i32 - 1, (n.y + 8 * i) as i32) } else { ((n.x + 8 * i) as i32, n.y as i32 - 1) };
+                self.un.get(x, y).filter(|u| u.mode == MODE_INTER)
+            };
+            let mut i = 0;
+            while i < len {
+                let Some(u) = get(i) else {
+                    i += 1;
+                    continue;
+                };
+                // 同じ動きの続く範囲をまとめる
+                let mut j = i + 1;
+                while j < len && get(j).is_some_and(|v| v.src == u.src && v.blend == u.blend) {
+                    j += 1;
+                }
+                let (o, l) = (8 * i >> c, 8 * (j - i) >> c);
+                let (ox, oy, sw, sh) = if left { (0, o, ov, l) } else { (o, 0, l, ov) };
+                self.strip(pl, ((n.x >> c) + ox, (n.y >> c) + oy, sw, sh), u, &mut t);
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let d = if left { x } else { y } as i32;
+                        // 縁で 1/2、ov だけ離れると 0
+                        let k = (32 * (2 * ov as i32 - 2 * d - 1)) / (2 * ov as i32);
+                        let p = &mut out[(oy + y) * w + ox + x];
+                        *p += (k * (t[y * sw + x] - *p) + 32) >> 6;
+                    }
+                }
+                i = j;
+            }
+        }
+        debug_assert!(out.len() == w * h);
+    }
+
+    /// 隣のブロックの動きによる、任意の長方形の予測。
+    fn strip(&self, pl: usize, r: (usize, usize, usize, usize), u: &Unit, out: &mut Vec<i32>) {
+        let c = (pl > 0) as usize;
+        let m = |s: Src, out: &mut Vec<i32>| predict::motion(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out);
+        m(u.src[0], out);
+        if u.blend > 0 && u.src[1].mode == MODE_INTER {
+            let mut b = vec![];
+            m(u.src[1], &mut b);
+            mix(out, &b, u.blend);
+        }
     }
 
     /// 予測 + 残差 を書き込む。
@@ -484,7 +540,7 @@ impl Search<'_, '_> {
                 let (j, q, tx) = self.choose_tx(n, mode, &res, e);
                 let j = j + lam * mb;
                 if best.as_ref().is_none_or(|b| j < b.0) {
-                    best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], cmode: 0 }, ci));
+                    best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], cmode: 0, lap: 0 }, ci));
                 }
                 continue;
             }
@@ -515,7 +571,7 @@ impl Search<'_, '_> {
                 }
                 let j = (e - ec).max(0.0) + q.dist + lam * s.c;
                 if best.as_ref().is_none_or(|b| j < b.0) {
-                    best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx: tx as u8, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], cmode: 0 }, ci));
+                    best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx: tx as u8, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], cmode: 0, lap: 0 }, ci));
                 }
             }
         }
@@ -655,6 +711,7 @@ impl Search<'_, '_> {
             j: f32,
             src: [Src; 2],
             blend: u8,
+            lap: u8,
             p: Vec<i32>,
             bits: f32,
         }
@@ -675,7 +732,7 @@ impl Search<'_, '_> {
             s.residual(0, n, &p, res);
             let bits = s.pred_bits(n, src, blend);
             let j = Self::satd(res, w, h) + sl * bits;
-            cand.push(Cand { j, src, blend, p, bits });
+            cand.push(Cand { j, src, blend, lap: 0, p, bits });
             j
         };
         // 周囲の予測の継承と、動き推定の出発点
@@ -766,6 +823,21 @@ impl Search<'_, '_> {
             }
         }
         cand.sort_by(|a, b| a.j.total_cmp(&b.j));
+        // 上位の動きで、隣の動きを縁で混ぜた形も調べる
+        for i in 0..cand.len().min(self.ef.modes) {
+            let (src, blend) = (cand[i].src, cand[i].blend);
+            let (a, l) = lap_sides(&self.pic.un, n, &src, blend);
+            if a || l {
+                let mut p = cand[i].p.clone();
+                self.pic.overlap(0, n, &mut p);
+                self.residual(0, n, &p, &mut res);
+                let mut s = Cost { m: self.m, c: 0.0 };
+                code_lap(&mut s, &self.pic.un, n, &src, blend, 1);
+                let bits = cand[i].bits + s.c;
+                cand.push(Cand { j: Self::satd(&res, w, h) + sl * bits, src, blend, lap: 1, p, bits });
+            }
+        }
+        cand.sort_by(|a, b| a.j.total_cmp(&b.j));
         cand.truncate(self.ef.modes);
         // 粗い評価で大きく劣る候補は量子化しない
         let l = cand[0].j * 1.1;
@@ -778,7 +850,7 @@ impl Search<'_, '_> {
             let (j, q, tx) = self.choose_tx(n, mode, &res, e);
             let j = j + lam * cd.bits;
             if best.as_ref().is_none_or(|b| j < b.0) {
-                best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
+                best = Some((j, Leaf { src: cd.src, blend: cd.blend, lap: cd.lap, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
             }
         }
         let (mut j, mut lf, ci) = best.unwrap();

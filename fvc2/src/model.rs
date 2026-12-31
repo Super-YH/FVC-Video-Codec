@@ -167,6 +167,8 @@ pub const WEIGHT: [i32; 4] = [8, 4, 6, 2];
 pub struct Leaf {
     pub src: [Src; 2],
     pub blend: u8,
+    /// 上と左のブロックの動きを縁で混ぜる (インターだけ)
+    pub lap: u8,
     pub cmode: u8,
     pub tx: u8,
     pub nb: [u8; 3],
@@ -381,9 +383,32 @@ pub struct FrameCtx {
     pub ktx: bool,
 }
 
+/// 縁の混合が意味を持つか: 違う動きの隣がある。戻り値は (上, 左)。
+pub fn lap_sides(un: &Units, n: &Node, src: &[Src; 2], blend: u8) -> (bool, bool) {
+    if src[0].mode != MODE_INTER {
+        return (false, false);
+    }
+    let (x, y) = (n.x as i32, n.y as i32);
+    let dif = |u: Option<&Unit>| u.is_some_and(|u| u.mode == MODE_INTER && (u.blend != blend || u.src[0] != src[0] || blend > 0 && u.src[1] != src[1]));
+    ((0..n.w() as i32).step_by(8).any(|i| dif(un.get(x + i, y - 1))), (0..n.h() as i32).step_by(8).any(|i| dif(un.get(x - 1, y + i))))
+}
+
+pub fn code_lap<S: Bits>(s: &mut S, un: &Units, n: &Node, src: &[Src; 2], blend: u8, v: u8) -> u8 {
+    let (a, l) = lap_sides(un, n, src, blend);
+    if !a && !l {
+        return 0;
+    }
+    let k = a as u32 | (l as u32) << 1;
+    let sq = (n.lw as u32 - 3) + 6 * (n.lh as u32 - 3);
+    s.bit(Cls::Filt, &[k | sq << 2, k | ((blend > 0) as u32) << 2 | ((n.lw + n.lh - 6) as u32) << 3], (blend > 0) as u32, v as u32) as u8
+}
+
 /// 葉の構文。復号時は `lf` を埋める。
 pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &mut Leaf) {
     (lf.src, lf.blend) = code_pred(s, un, n, fc.nref, lf.src, lf.blend);
+    if fc.ktx {
+        lf.lap = code_lap(s, un, n, &lf.src, lf.blend, lf.lap);
+    }
     let mode = lf.src[0].mode;
     let dec = s.is_dec();
     let (w, h) = (n.w(), n.h());
