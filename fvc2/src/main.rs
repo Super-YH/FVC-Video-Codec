@@ -20,15 +20,17 @@ Rate control:
 
 Speed / quality:
   -p, --preset NAME    ultrafast  fast  medium          real-time path, light deblocking
-                       slow  slower  veryslow  placebo  full search, learned filter
-                       (default: fast for video, slower for still images)
+                       slow  slower  veryslow  placebo  full RD search
+                       (stills also use the learned filter)
+                       (default: slow for video, slower for still images)
   --filter MODE        none | deblock | learned         override the preset's loop filter
   --cqp N              chroma quantizer offset (default 4)
-  --lambda X           rate-distortion multiplier (default 0.11)
+  --lambda X           rate-distortion multiplier (default 0.09 video, 0.11 still)
 
 Video:
   --keyint N           distance between I frames (default 250, 0 = first frame only)
   --gop N              hierarchical group length: 1 (no B frames), 2, 4, 8 (default 8)
+  --qpoff I,B1,B2,B3   qp offsets of I and the B levels (default -5,3,5,7)
   --frames N           stop after N frames
   --seek N             skip the first N frames
 
@@ -141,7 +143,7 @@ fn opts(a: &[String]) -> R<Opt> {
 }
 
 fn config(o: &Opt, video: bool) -> (Config, String) {
-    let name = o.preset.clone().unwrap_or(if video { "fast" } else { "slower" }.into());
+    let name = o.preset.clone().unwrap_or(if video { "slow" } else { "slower" }.into());
     let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0 };
     let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0 };
     let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi };
@@ -164,13 +166,13 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         qp: o.qp.unwrap_or(64),
         cqp_off: o.cqp.unwrap_or(d.cqp_off),
         effort,
-        lambda: o.lambda.unwrap_or(d.lambda),
+        lambda: o.lambda.unwrap_or(if video { 0.09 } else { d.lambda }),
         filter: o.filter.unwrap_or(if fast.is_some() { 2 } else { 1 }),
         keyint: o.keyint.unwrap_or(250),
         fast,
         rd: fast.is_some() && !effort.fast,
         gop: if video { o.gop.unwrap_or(8) } else { 1 },
-        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 4]>::try_from) { v } else if video { [-5, 4, 7, 9] } else { [0; 4] },
+        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 4]>::try_from) { v } else if video { [-5, 3, 5, 7] } else { [0; 4] },
         ..d
     };
     (c, name)
@@ -180,12 +182,16 @@ const FILTERS: [&str; 3] = ["none", "learned", "deblock"];
 
 fn describe(c: &Config, name: &str) {
     let e = &c.effort;
-    match &c.fast {
+    if c.rd {
+        println!("Preset : {name} (video RD search: {} candidates, rectangle depth {}, blend {}, {} bi-pred refinements)", e.modes, e.bt, e.blend, e.bi);
+    } else {
+        match &c.fast {
         Some(f) => println!(
             "Preset : {name} (real-time path: min block {}, sub-pel passes {}, {} reference frame{})",
             if f.small { "8x8" } else { "16x16" }, f.subpel, if f.ref2 { 2 } else { 1 }, if f.ref2 { "s" } else { "" }
         ),
         None => println!("Preset : {name} (full search: {} modes, rectangle depth {}, blend {}, directional DCT {})", e.modes, e.bt, e.blend, e.tx),
+    }
     }
     println!(
         "Coding : qp {} (step {:.2}), chroma {:+}, lambda {}, loop filter: {}, threads {}",

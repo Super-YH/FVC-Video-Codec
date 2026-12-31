@@ -23,5 +23,13 @@
 lena 512x512、2 KiB: 2,044 バイトで Y 30.03 dB / RGB 27.39 dB (`-p veryslow`)。
 VVenC slower は 2,001 バイトで Y 30.23 / RGB 28.61 dB、libaom は 1,979 バイトで Y 29.40 / RGB 27.77 dB。
 
-動画 (`-p medium`、x264 medium 比の BD-rate、負が良い): FourPeople 720p -3.8%、akiyo +7%、parkrun 720p +19%、foreman +28%。
-速度は x264 medium の 1/8〜1/4 程度。
+動画 (x264 medium 比の BD-rate、フレーム平均の輝度 PSNR、負が良い。CIF は 33 枚、720p は 17 枚):
+
+| 動画 | FVC2 medium | FVC2 slow (既定) | x264 veryslow |
+|---|---|---|---|
+| foreman CIF | +20.8% | -8.7% | -9.0% |
+| akiyo CIF | -1.6% | -16.2% | -5.3% |
+| FourPeople 720p | -8.6% | -19.9% | -4.6% |
+| parkrun 720p | +5.8% | -5.6% | -3.3% |
+
+`slow` の速度は CIF で 10〜20 fps、720p で 0.7〜4 fps。`slow` 以上は 64x64 ごとの波状並列の RD 決定、`medium` 以下は実時間向けの簡易経路。
