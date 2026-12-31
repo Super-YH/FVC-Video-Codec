@@ -134,22 +134,32 @@ impl Model {
         Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 6 }
     }
 
-    /// 組み込みの事前学習済み状態 (なければ初期状態)。
+    /// 組み込みの事前学習済み状態 (静止画用)。
     pub fn pretrained() -> Self {
         static M: OnceLock<Model> = OnceLock::new();
-        M.get_or_init(|| {
-            let mut m = Model::blank();
-            if let Some(path) = std::env::var_os("FVC2_PRIOR") {
+        M.get_or_init(|| Self::builtin("FVC2_PRIOR", include_bytes!("prior.bin"))).clone()
+    }
+
+    /// 組み込みの事前学習済み状態 (最上位ブロックが 64x64 の動画用)。
+    pub fn pretrained_video() -> Self {
+        static M: OnceLock<Model> = OnceLock::new();
+        M.get_or_init(|| Self::builtin("FVC2_VPRIOR", include_bytes!("prior_video.bin"))).clone()
+    }
+
+    fn builtin(env: &str, b: &[u8]) -> Self {
+        let mut m = Model::blank();
+        match std::env::var_os(env) {
+            Some(path) => {
                 if let Ok(b) = std::fs::read(path) {
                     m.load(&b);
                 }
-            } else {
-                m.load(include_bytes!("prior.bin"));
             }
-            m.set_runtime();
-            m
-        })
-        .clone()
+            None => {
+                m.load(b);
+            }
+        }
+        m.set_runtime();
+        m
     }
 
     /// 事前学習の観測数を頭打ちにして、実行時にも画像へ適応できるようにする。
@@ -446,6 +456,10 @@ pub struct Trace {
 }
 
 impl Trace {
+    /// (種類 | 値 << 8 | 選択 << 16), 文脈... の並び
+    pub fn words(&self) -> &[u32] {
+        &self.v
+    }
     fn push(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) {
         self.v.push((cls as u32) | v << 8 | sel << 16);
         self.v.extend(ctx);

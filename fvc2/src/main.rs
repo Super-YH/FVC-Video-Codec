@@ -66,6 +66,7 @@ fn run() -> R<()> {
         "dec" => dec(&a[1..]),
         "info" if a.len() == 2 => info(&a[1]),
         "train" if a.len() >= 3 => train(&a[1], &a[2..]),
+        "traces" if a.len() >= 3 => traces(&a[1], &a[2..]),
         "dump" if a.len() >= 3 => dump(&a[1], &a[2..]),
         s => Err(format!("unknown command or missing arguments: {s} (try --help)").into()),
     }
@@ -548,6 +549,48 @@ fn dump(out: &str, a: &[String]) -> R<()> {
     Ok(())
 }
 
+/// 確率モデルの実験用: フレームごとの (種類, ビットの文脈の列) を 16 ビット単位で書き出す。
+fn traces(out: &str, a: &[String]) -> R<()> {
+    let o = opts(a)?;
+    let vq = env_list("FVC2_VQPS", &[56, 66, 76]);
+    let cap = env_list("FVC2_CAP", &[100_000])[0] as usize;
+    let mut w = BufWriter::new(File::create(out)?);
+    for (k, p) in o.pos.iter().enumerate() {
+        for i in 0..2 {
+            let mut y = Y4m::open(BufReader::new(File::open(p)?))?;
+            let vo = Opt { preset: o.preset.clone(), qp: Some(vq[(k + i) % vq.len()]), ..Opt::default() };
+            let mut e = Encoder::new(y.w, y.h, config(&vo, true).0);
+            e.record = true;
+            let mut v = vec![];
+            for _ in 0..o.frames.unwrap_or(17) {
+                let Some(f) = y.next()? else { break };
+                v.extend(e.push(&f));
+            }
+            v.extend(e.flush());
+            for c in v {
+                let Some(t) = c.trace else { continue };
+                let ty = match c.ty { FrameType::I => 0u16, FrameType::P => 1, _ if !c.rec.r.p[0].v.is_empty() => 2, _ => 3 };
+                let t = t.words();
+                let (mut i, mut n) = (0, 0);
+                let mut b: Vec<u16> = vec![];
+                while i < t.len() && n < cap {
+                    let l = 1 + fvc2::entropy::CLASSES[(t[i] & 255) as usize].0.len();
+                    b.push((t[i] & 0xffff) as u16);
+                    b.push((t[i] >> 16) as u16);
+                    b.extend(t[i + 1..i + l].iter().map(|&x| x as u16));
+                    i += l;
+                    n += 1;
+                }
+                for x in [ty as u32, k as u32, i as u32, b.len() as u32] {
+                    w.write_all(&x.to_le_bytes())?;
+                }
+                w.write_all(&b.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 学習用の画像 (.ppm) と動画 (.y4m) を実際に符号化し、その統計で確率モデルの初期値を作る。
 fn train(out: &str, a: &[String]) -> R<()> {
     let o = opts(a)?;
@@ -561,7 +604,7 @@ fn train(out: &str, a: &[String]) -> R<()> {
     if let Ok(b) = std::fs::read(out) {
         cur.load(&b);
     }
-    let jobs: Vec<(&String, i32)> = o.pos.iter().flat_map(|p| if p.ends_with(".y4m") { &vq } else { &qps }.iter().map(move |&q| (p, q))).collect();
+    let jobs: Vec<(&String, i32)> = o.pos.iter().enumerate().flat_map(|(i, p)| if p.ends_with(".y4m") { std::slice::from_ref(&vq[i % vq.len()]) } else { &qps[..] }.iter().map(move |&q| (p, q))).collect();
     for r in 0..rounds {
         let mut search = cur.clone();
         search.set_runtime();
@@ -569,7 +612,7 @@ fn train(out: &str, a: &[String]) -> R<()> {
             let (p, q) = jobs[k];
             if p.ends_with(".y4m") {
                 let mut y = Y4m::open(BufReader::new(File::open(p).unwrap())).unwrap();
-                let vo = Opt { preset: Some(["fast", "medium"][k % 2].into()), qp: Some(q), ..Opt::default() };
+                let vo = Opt { preset: Some("slow".into()), qp: Some(q), ..Opt::default() };
                 let mut e = Encoder::new(y.w, y.h, config(&vo, true).0);
                 e.record = true;
                 let mut v = vec![];
@@ -578,7 +621,7 @@ fn train(out: &str, a: &[String]) -> R<()> {
                     v.extend(e.push(&f));
                 }
                 v.extend(e.flush());
-                v.into_iter().filter(|c| matches!(c.ty, FrameType::P | FrameType::B)).map(|c| (c.trace.unwrap(), c.stat.iter().sum::<f64>())).collect()
+                v.into_iter().filter(|c| c.trace.is_some()).map(|c| (c.trace.unwrap(), c.stat.iter().sum::<f64>())).collect()
             } else {
                 let (t, b, ..) = encode_trace(&load(p).unwrap(), &Config { par: false, ..config(&o, false).0 }, q, search.clone());
                 vec![(t, b)]

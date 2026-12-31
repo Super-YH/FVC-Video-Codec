@@ -571,7 +571,7 @@ impl Encoder {
                     continue;
                 }
                 let start = if r.ty == FrameType::I { None } else { model.take() };
-                let mut e = Enc::new(start.unwrap_or_else(Model::pretrained));
+                let mut e = Enc::new(start.unwrap_or_else(Model::pretrained_video));
                 e.trace = record.then(Trace::default);
                 let (w, h) = (r.rec.f.p[0].w, r.rec.f.p[0].h);
                 let mut un = Units::new(w, h);
@@ -587,7 +587,7 @@ impl Encoder {
                 data.extend(b);
                 out.push(Coded { ty: r.ty, poc: r.poc as usize, qp: r.qp, data, rec: r.rec, stat, trace });
             }
-            (out, model.unwrap_or_else(Model::pretrained))
+            (out, model.unwrap_or_else(Model::pretrained_video))
         }));
         if intra {
             // 最初の見積もりを早く実際の統計に合わせる
@@ -632,7 +632,7 @@ impl Encoder {
             }
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
             let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
-            let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained())));
+            let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained_video())));
             let org = cl.as_ref().unwrap_or(org);
             tasks.push(Task { org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, 127), refs, fz });
             copies.push(None);
@@ -938,7 +938,8 @@ impl<'a> Decoder<'a> {
             let (w, h) = (pad8(self.w), pad8(self.h));
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             let m = if intra { None } else { self.model.take() };
-            let mut s = Dec::new(m.unwrap_or_else(Model::pretrained), &b[hd.len..]);
+            let prior = if hd.sb == SB_VIDEO { Model::pretrained_video } else { Model::pretrained };
+            let mut s = Dec::new(m.unwrap_or_else(prior), &b[hd.len..]);
             for n in sbs(w, h, hd.sb) {
                 read_tree(&mut s, &mut pic, &n)?;
             }
