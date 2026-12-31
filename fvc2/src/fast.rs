@@ -1153,3 +1153,177 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
     });
     out
 }
+
+/// 原画だけを使った、GOP の中の参照の重要度の見積もり。
+/// `f`: 表示順に並んだ (原画の 1/2 縮小、1/4 縮小)。先頭は前の GOP の I / P、最後がこの GOP の I / P。
+/// 戻り値: フレームごとの、32x32 ごとの qp の差。
+pub fn importance(f: &[(Plane, Plane)], strength: f32) -> Vec<(usize, Vec<i8>)> {
+    let n = f.len();
+    let (w, h) = (f[0].0.w, f[0].0.h);
+    let (bw, bh) = (w.div_ceil(8), h.div_ceil(8));
+    if n < 2 || w < 16 || h < 16 {
+        return vec![(0, vec![]); n];
+    }
+    // (フレーム, 過去の参照, 未来の参照)。符号化の順
+    fn order(a: usize, b: usize, o: &mut Vec<(usize, usize, Option<usize>)>) {
+        if b - a > 1 {
+            let m = a + 1 + (b - a - 1) / 2;
+            o.push((m, a, Some(b)));
+            order(a, m, o);
+            order(m, b, o);
+        }
+    }
+    let mut ord = vec![(n - 1, 0, None)];
+    order(0, n - 1, &mut ord);
+    struct Est {
+        intra: Vec<f32>,
+        /// 参照ごとの (動き, 誤差) と、両方の平均の誤差
+        inter: [Vec<((i32, i32), f32)>; 2],
+        both: Vec<f32>,
+    }
+    let mut est: Vec<Option<Est>> = (0..ord.len()).map(|_| None).collect();
+    let pads: Vec<predict::RefPlane> = f.iter().map(|p| predict::RefPlane::new(&p.0, 32)).collect();
+    par_chunks(&mut est, 1, |k, e| {
+        let (i, a, b) = ord[k];
+        let o = &f[i].0;
+        let cm: Vec<(usize, &predict::RefPlane, (usize, Vec<(i16, i16)>))> = [Some(a), b].into_iter().flatten().map(|r| (r, &pads[r], coarse(&f[i].1, &f[r].1))).collect();
+        let mut r = Est { intra: vec![], inter: [vec![], vec![]], both: vec![] };
+        let mut left = [(0, 0); 2];
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (x, y) = ((bx * 8).min(w - 8), (by * 8).min(h - 8));
+                let src = &o.v[y * w + x..];
+                // イントラ: 平均、左、上の画素からの延長のうち良いもの
+                let (mut s, mut sh, mut sv) = (0i32, 0i32, 0i32);
+                for j in 0..8 {
+                    s += src[j * w..j * w + 8].iter().map(|&v| v as i32).sum::<i32>();
+                }
+                let m = s / 64;
+                s = 0;
+                for j in 0..8 {
+                    let l = if x > 0 { o.v[(y + j) * w + x - 1] as i32 } else { m };
+                    for q in 0..8 {
+                        let v = src[j * w + q] as i32;
+                        let t = if y > 0 { o.v[(y - 1) * w + x + q] as i32 } else { m };
+                        s += (v - m).abs();
+                        sh += (v - l).abs();
+                        sv += (v - t).abs();
+                    }
+                }
+                r.intra.push(s.min(sh).min(sv) as f32 + 200.0);
+                let mut best = [((0, 0), f32::MAX); 2];
+                for (q, (_, p, (cw, cv))) in cm.iter().enumerate() {
+                    let at = |dx: i32, dy: i32| p.off(x as i32 + dx, y as i32 + dy, 8, 8);
+                    let cost = |v: (i32, i32)| sad(src, w, &p.v[at(v.0, v.1)..], p.s, 8, 8) as f32 + 2.0 * ((v.0 - left[q].0).abs() + (v.1 - left[q].1).abs()).min(8) as f32;
+                    // 1/4 画素単位 -> 1/2 縮小の画素
+                    let c = cv[(by / 2 * cw + bx / 2).min(cv.len() - 1)];
+                    let mut b = (f32::MAX, (0, 0));
+                    for v in [(0, 0), left[q], (c.0 as i32 / 8, c.1 as i32 / 8)] {
+                        let k = cost(v);
+                        if k < b.0 {
+                            b = (k, v);
+                        }
+                    }
+                    for _ in 0..6 {
+                        let c = b.1;
+                        for d in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                            let v = (c.0 + d.0, c.1 + d.1);
+                            let k = cost(v);
+                            if k < b.0 {
+                                b = (k, v);
+                            }
+                        }
+                        if b.1 == c {
+                            break;
+                        }
+                    }
+                    left[q] = b.1;
+                    best[q] = (b.1, b.0);
+                    r.inter[q].push((b.1, b.0));
+                }
+                r.both.push(if cm.len() == 2 {
+                    let (p, q) = (cm[0].1, cm[1].1);
+                    let a = p.off(x as i32 + best[0].0 .0, y as i32 + best[0].0 .1, 8, 8);
+                    let b = q.off(x as i32 + best[1].0 .0, y as i32 + best[1].0 .1, 8, 8);
+                    predict::sad_avg(src, w, &p.v[a..], &q.v[b..], p.s, 8, 8) as f32
+                } else {
+                    f32::MAX
+                });
+            }
+        }
+        e[0] = Some(r);
+    });
+    // 参照されるフレームへ、逆順に重要度を伝える
+    let mut prop = vec![vec![0f32; bw * bh]; n];
+    for (k, &(i, a, b)) in ord.iter().enumerate().rev() {
+        let e = est[k].as_ref().unwrap();
+        if k == 0 {
+            // 次の GOP からの参照は、この I / P 自身が予測で済む割合が続くと見て補う
+            let g = 0.6;
+            for (p, v) in prop[i].iter_mut().enumerate() {
+                let r = (1.0 - (e.inter[0][p].1 - 60.0).max(0.0) / e.intra[p]).max(0.0) * g;
+                *v = (*v + r * e.intra[p]) / (1.0 - r);
+            }
+        }
+        for by in 0..bh {
+            for bx in 0..bw {
+                let p = by * bw + bx;
+                let c = [e.inter[0][p].1, if b.is_some() { e.inter[1][p].1 } else { f32::MAX }];
+                let m = c[0].min(c[1]).min(e.both[p]);
+                let it = e.intra[p];
+                let amount = (it + prop[i][p]) * (1.0 - (m - 60.0).max(0.0) / it).max(0.0);
+                if amount <= 0.0 {
+                    continue;
+                }
+                let share = if e.both[p] <= c[0].min(c[1]) { [0.5, 0.5] } else if c[0] <= c[1] { [1.0, 0.0] } else { [0.0, 1.0] };
+                for (q, r) in [Some(a), b].into_iter().enumerate() {
+                    let (Some(r), true) = (r, share[q] > 0.0) else { continue };
+                    let v = e.inter[q][p].0;
+                    // 参照先の 4 ブロックへ面積に応じて配る
+                    let (x, y) = ((bx * 8) as i32 + v.0, (by * 8) as i32 + v.1);
+                    let (fx, fy) = (x.rem_euclid(8), y.rem_euclid(8));
+                    for (dx, dy, a) in [(0, 0, (8 - fx) * (8 - fy)), (1, 0, fx * (8 - fy)), (0, 1, (8 - fx) * fy), (1, 1, fx * fy)] {
+                        let (cx, cy) = (x.div_euclid(8) + dx, y.div_euclid(8) + dy);
+                        if a > 0 && cx >= 0 && cy >= 0 && (cx as usize) < bw && (cy as usize) < bh {
+                            prop[r][cy as usize * bw + cx as usize] += amount * share[q] * a as f32 / 64.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let intra: Vec<Option<&Vec<f32>>> = (0..n).map(|i| ord.iter().position(|o| o.0 == i).map(|k| &est[k].as_ref().unwrap().intra)).collect();
+    let (dw, dh) = (w.div_ceil(16), h.div_ceil(16));
+    (0..n)
+        .map(|i| {
+            // 先頭 (前の GOP のフレーム) のイントラ誤差は計算していないので、次のフレームのもので代用する
+            let it = intra[i].or(intra[1]).unwrap();
+            let r: Vec<f32> = (0..dw * dh)
+                .map(|k| {
+                    let (mut s, mut p) = (0.0, 0.0);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let (x, y) = ((k % dw * 2 + dx).min(bw - 1), (k / dw * 2 + dy).min(bh - 1));
+                        s += it[y * bw + x];
+                        p += prop[i][y * bw + x];
+                    }
+                    ((s + p) / s).log2()
+                })
+                .collect();
+            let mean = r.iter().sum::<f32>() / r.len() as f32;
+            (dw, r.iter().map(|v| (-(v - mean) * strength / DQ_STEP as f32).round().clamp(-DQ_MAX as f32, DQ_MAX as f32) as i8).collect())
+        })
+        .collect()
+}
+
+/// 1/2 縮小。
+pub fn half_size(p: &Plane) -> Plane {
+    let (w, h) = (p.w / 2, p.h / 2);
+    let mut o = Plane::new(w.max(1), h.max(1), 0);
+    for y in 0..h {
+        let (a, b) = (&p.v[2 * y * p.w..][..p.w], &p.v[(2 * y + 1) * p.w..][..p.w]);
+        for ((o, a), b) in o.v[y * w..][..w].iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+            *o = (a[0] + a[1] + b[0] + b[1] + 2) >> 2;
+        }
+    }
+    o
+}

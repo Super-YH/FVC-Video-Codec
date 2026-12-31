@@ -383,6 +383,37 @@ pub struct FrameCtx {
     pub ktx: bool,
 }
 
+/// ブロックごとの qp の差を送る単位 (log2) と、差の刻み。
+pub const DQ_LW: usize = 5;
+pub const DQ_STEP: i32 = 2;
+pub const DQ_MAX: i32 = 6;
+
+/// 差を先頭で送る節か。
+pub fn dq_unit(n: &Node) -> bool {
+    n.bt == 0 && n.lw == DQ_LW && n.lh == DQ_LW
+}
+
+/// 単位より大きい正方形か、それを 2 分割したもので、葉になったとき自身の差を送る節か。
+pub fn dq_big(n: &Node) -> bool {
+    n.lw + n.lh + n.bt > 2 * DQ_LW
+}
+
+/// 量子化の差 (`DQ_STEP` 単位)。直前に送った値 `prev` との差を送る。
+pub fn code_dq<S: Bits>(s: &mut S, prev: i32, v: i32) -> i32 {
+    let d = v - prev;
+    let p = (prev + DQ_MAX) as u32;
+    if s.bit(Cls::Filt, &[160 + p, 192], 2, (d != 0) as u32) == 0 {
+        return prev;
+    }
+    let neg = if prev == -DQ_MAX { 0 } else if prev == DQ_MAX { 1 } else { s.bit(Cls::Filt, &[176 + p, 193], 3, (d < 0) as u32) };
+    let lim = if neg != 0 { prev + DQ_MAX } else { DQ_MAX - prev };
+    let mut a = 1;
+    while a < lim && s.bit(Cls::Filt, &[200 + a as u32, 200 + a as u32], 2, (d.abs() > a) as u32) != 0 {
+        a += 1;
+    }
+    if neg != 0 { prev - a } else { prev + a }
+}
+
 /// 縁の混合が意味を持つか: 違う動きの隣がある。戻り値は (上, 左)。
 pub fn lap_sides(un: &Units, n: &Node, src: &[Src; 2], blend: u8) -> (bool, bool) {
     if src[0].mode != MODE_INTER {

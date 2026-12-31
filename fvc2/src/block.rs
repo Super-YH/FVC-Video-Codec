@@ -16,6 +16,8 @@ pub struct Pic<'a> {
     pub qp: i32,
     pub cqp: i32,
     pub fc: FrameCtx,
+    /// ブロックごとの qp の差 (`DQ_STEP` 単位)
+    pub dq: i32,
     /// この画像が全体の一部を切り出したものである場合の、左上の位置 (輝度の画素)
     pub ox: usize,
     pub oy: usize,
@@ -24,10 +26,10 @@ pub struct Pic<'a> {
 impl<'a> Pic<'a> {
     pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a RefPic>, dirtx: bool) -> Self {
         let nref = refr.len();
-        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false }, ox: 0, oy: 0 }
+        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false }, ox: 0, oy: 0, dq: 0 }
     }
     pub fn step(&self, pl: usize) -> i32 {
-        step(if pl == 0 { self.qp } else { self.cqp })
+        step((if pl == 0 { self.qp } else { self.cqp }) + self.dq * DQ_STEP)
     }
 
     fn border(&self, pl: usize, n: &Node) -> predict::Border {
@@ -196,6 +198,8 @@ pub fn mix(a: &mut [i32], b: &[i32], blend: u8) {
 pub enum Tree {
     Leaf(Leaf),
     Split(Split, Vec<Tree>),
+    /// qp の差を付けた部分木
+    Dq(i32, Box<Tree>),
 }
 
 /// 探索の設定。
@@ -234,6 +238,8 @@ pub struct Search<'a, 'b> {
     pub hint: [Src; 2],
     /// 速い見積もりによる分割 (最上位ブロックの中の 8x8 ごとの葉の log2 と動き)
     pub guide: Vec<(u8, Src)>,
+    /// 32x32 ごとの qp の差 (全体の幅, 値)。空なら使わない
+    pub dqs: &'b (usize, Vec<i8>),
     pub me: Option<&'b crate::fast::Ctx<'b>>,
 }
 
@@ -900,6 +906,7 @@ impl Search<'_, '_> {
                     self.finish_intra(c, t);
                 }
             }
+            Tree::Dq(_, t) => self.finish_intra(n, t),
         }
     }
 
@@ -910,7 +917,46 @@ impl Search<'_, '_> {
     }
 
     /// `limit` 以上になったら打ち切る (None)。戻るとき、復元画像は最良の状態。
+    /// qp の差を決める単位のブロックなら、差を付けて探索する。
+    /// 重要な (細かく量子化する) 場所の歪みを重く見るため、コストはフレームの λ に換算して返す。
     pub fn node(&mut self, n: &Node, limit: f32) -> Option<(f32, Tree)> {
+        if self.dqs.1.is_empty() || !dq_unit(n) {
+            return self.node_at(n, limit);
+        }
+        let v = self.dq_at(n);
+        let l0 = self.lambda;
+        let k = self.set_dq(v);
+        let r = self.node_at(n, limit / k);
+        self.lambda = l0;
+        self.pic.dq = 0;
+        r.map(|(j, t)| (j * k, Tree::Dq(v, Box::new(t))))
+    }
+
+    fn dq_at(&self, n: &Node) -> i32 {
+        let (bw, v) = self.dqs;
+        let (x, y) = ((n.x + self.pic.ox) >> DQ_LW, (n.y + self.pic.oy) >> DQ_LW);
+        let (mut s, mut c) = (0, 0);
+        for j in y..y + (n.h() >> DQ_LW).max(1) {
+            for i in x..(x + (n.w() >> DQ_LW).max(1)).min(*bw) {
+                if let Some(d) = v.get(j * bw + i) {
+                    s += *d as i32;
+                    c += 1;
+                }
+            }
+        }
+        (s as f32 / c.max(1) as f32).round() as i32
+    }
+
+    /// qp の差と、それに合う λ を設定する。戻り値は コスト -> フレームの λ でのコスト の倍率。
+    fn set_dq(&mut self, v: i32) -> f32 {
+        let a = self.pic.step(0) as f32;
+        self.pic.dq = v;
+        let k = (a / self.pic.step(0) as f32).powi(2);
+        self.lambda /= k;
+        k
+    }
+
+    fn node_at(&mut self, n: &Node, limit: f32) -> Option<(f32, Tree)> {
         let (pw, ph) = (self.pic.un.w * 8, self.pic.un.h * 8);
         if n.x >= pw || n.y >= ph {
             return Some((0.0, Tree::Split(Split::None, vec![])));
@@ -937,12 +983,21 @@ impl Search<'_, '_> {
             }
         }
         if !forced && !dive && !(self.ef.fast && self.me.is_none() && n.lw > 6) {
+            // 単位より大きい葉は、含まれる範囲の平均の差を使う
+            let big = !self.dqs.1.is_empty() && dq_big(n);
+            let v = if big { self.dq_at(n) } else { 0 };
+            let l0 = self.lambda;
+            let k = if big { self.set_dq(v) } else { 1.0 };
             let (j, lf) = self.leaf(n);
-            let j = j + bits[0];
+            if big {
+                self.lambda = l0;
+                self.pic.dq = 0;
+            }
+            let j = j * k + bits[0];
             simple = same && self.me.is_some_and(|m| lf.nb[0] < m.c.keep) || lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
             if j < lim {
                 lim = j;
-                best = Some((j, Tree::Leaf(lf)));
+                best = Some((j, if big { Tree::Dq(v, Box::new(Tree::Leaf(lf))) } else { Tree::Leaf(lf) }));
                 fresh = true;
             }
         }
@@ -962,7 +1017,7 @@ impl Search<'_, '_> {
                     .map(|&(i, sp)| {
                         let b = bits[[2, 3, 1][i]];
                         sc.spawn(move || {
-                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], par: me.par && n.lw.min(n.lh) > 5 };
+                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], dqs: me.dqs, par: me.par && n.lw.min(n.lh) > 5 };
                             let mut j = b;
                             let mut v = vec![];
                             for c in n.children(sp) {

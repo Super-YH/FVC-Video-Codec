@@ -33,6 +33,7 @@ Video:
   --gop N              hierarchical group length: 1 (no B frames), 2, 4, 8, 16, 32
                        (default 16 for slow and above, 8 otherwise)
   --qpoff I,B1..B5     qp offsets of I and the five B levels
+  --aq F               strength of per-block qp from temporal importance, 0 = off [1.8]
   --no-denoise         do not temporally filter reference frames before coding
                        (slow and above; the filter averages out noise)
   --frames N           stop after N frames
@@ -83,6 +84,7 @@ struct Opt {
     gop: Option<usize>,
     qpoff: Option<Vec<i32>>,
     no_denoise: bool,
+    aq: Option<f32>,
     target: Option<usize>,
     frames: Option<usize>,
     seek: usize,
@@ -129,6 +131,7 @@ fn opts(a: &[String]) -> R<Opt> {
             "--qpoff" => o.qpoff = Some(v()?.split(',').map(|s| num(k, s)).collect::<R<Vec<i32>>>()?),
             "--lambda" => o.lambda = Some(num(k, v()?)?),
             "--keyint" => o.keyint = Some(num(k, v()?)?),
+            "--aq" => o.aq = Some(num(k, v()?)?),
             "--no-denoise" => o.no_denoise = true,
             "--gop" => {
                 o.gop = Some(num(k, v()?)?);
@@ -153,7 +156,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
     let name = o.preset.clone().unwrap_or(if video { "slow" } else { "slower" }.into());
     let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0 };
     let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0 };
-    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: std::env::var("KT").map_or(2, |s| s.parse().unwrap()) };
+    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2 };
     let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
     let (effort, fast) = match name.as_str() {
         // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路
@@ -180,6 +183,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         keyint: o.keyint.unwrap_or(250),
         fast,
         denoise: !o.no_denoise,
+        aq: o.aq.unwrap_or(1.8),
         rd: fast.is_some() && !effort.fast,
         gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 16 }) } else { 1 },
         qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-5, 3, 5, 7, 8, 9] } else if video { [-5, 3, 6, 9, 11, 12] } else { [0; 6] },

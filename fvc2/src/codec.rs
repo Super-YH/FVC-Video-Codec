@@ -42,6 +42,8 @@ pub struct Config {
     pub fast: Option<fast::FastCfg>,
     /// 動画: ブロックごとに実際の歪みとビット数で決める (波状並列)
     pub rd: bool,
+    /// 後のフレームから参照される量に応じて qp を変える強さ (`rd` のときだけ)
+    pub aq: f32,
     /// 参照の元になるフレームを、前後のフレームで雑音を減らしてから符号化する (`rd` のときだけ)
     pub denoise: bool,
     /// 階層 GOP の長さ (1, 2, 4, 8)。1 なら B フレームなし
@@ -52,7 +54,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, denoise: true, gop: 1, qp_off: [0; 6] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, gop: 1, qp_off: [0; 6] }
     }
 }
 
@@ -138,16 +140,38 @@ fn sbs(w: usize, h: usize, lw: usize) -> impl Iterator<Item = Node> {
     (0..h).step_by(s).flat_map(move |y| (0..w).step_by(s).map(move |x| Node { x, y, lw, lh: lw, bt: 0 }))
 }
 
+/// 有効な係数を持つ葉があるか。
+fn has_coef(t: &Tree) -> bool {
+    match t {
+        Tree::Leaf(l) => l.nb != [0; 3],
+        Tree::Split(_, v) => v.iter().any(has_coef),
+        Tree::Dq(_, t) => has_coef(t),
+    }
+}
+
 /// 構文だけを書く (復元は探索側で済んでいる)。
-fn write_tree(s: &mut Enc, un: &mut Units, fc: &FrameCtx, n: &Node, t: &mut Tree) {
+/// `dq`: 直前に送った qp の差。差は、大きな葉なら分割の情報のあと、単位の大きさの節なら先頭で送る。
+fn write_tree(s: &mut Enc, un: &mut Units, fc: &FrameCtx, dq: &mut i32, n: &Node, t: &mut Tree) {
     let (w, h) = (un.w * 8, un.h * 8);
     if n.x >= w || n.y >= h {
         return;
     }
     let forced = n.x + n.w() > w || n.y + n.h() > h;
+    // 係数が無ければ差は復元に影響しないので、直前の値のままにする
+    let want = if !has_coef(t) { *dq } else if let Tree::Dq(v, _) = t { *v } else { 0 };
+    let t = match t {
+        Tree::Dq(_, t) => &mut **t,
+        t => t,
+    };
+    if fc.ktx && dq_unit(n) {
+        *dq = code_dq(s, *dq, want);
+    }
     match t {
         Tree::Leaf(lf) => {
             code_split(s, un, n, Split::None);
+            if fc.ktx && dq_big(n) {
+                *dq = code_dq(s, *dq, want);
+            }
             code_leaf(s, un, fc, n, lf);
             un.fill(n.x, n.y, n.w(), n.h(), unit_of(n, lf));
         }
@@ -156,9 +180,10 @@ fn write_tree(s: &mut Enc, un: &mut Units, fc: &FrameCtx, n: &Node, t: &mut Tree
                 code_split(s, un, n, *sp);
             }
             for (c, t) in n.children(*sp).iter().zip(v) {
-                write_tree(s, un, fc, c, t);
+                write_tree(s, un, fc, dq, c, t);
             }
         }
+        Tree::Dq(..) => unreachable!("nested qp difference"),
     }
 }
 
@@ -171,7 +196,13 @@ fn read_tree(s: &mut Dec, pic: &mut Pic, n: &Node) -> Result<(), String> {
         return Err("corrupt data".into());
     }
     let forced = n.x + n.w() > w || n.y + n.h() > h;
+    if pic.fc.ktx && dq_unit(n) {
+        pic.dq = code_dq(s, pic.dq, 0);
+    }
     let sp = if forced { Split::Quad } else { code_split(s, &pic.un, n, Split::None) };
+    if sp == Split::None && pic.fc.ktx && dq_big(n) {
+        pic.dq = code_dq(s, pic.dq, 0);
+    }
     if sp == Split::None {
         let mut lf = Leaf::default();
         code_leaf(s, &pic.un, &pic.fc, n, &mut lf);
@@ -200,14 +231,16 @@ fn decide_full(org: &Frame, refs: &[Arc<RefFrame>], cfg: &Config, qp: i32, enc: 
     let mut trees = vec![];
     for n in sbs(w, h, SB) {
         let snap = Frozen::new(&enc.m);
-        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], par: cfg.par };
+        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, par: cfg.par };
         let (_, mut t) = s.node(&n, f32::MAX).expect("search always finds a tree");
         sp = s.pic;
-        write_tree(enc, &mut un, &sp.fc, &n, &mut t);
+        write_tree(enc, &mut un, &sp.fc, &mut 0, &n, &mut t);
         trees.push(t);
     }
     Decided { trees, rec: sp.rec, un }
 }
+
+static NO_DQ: (usize, Vec<i8>) = (0, vec![]);
 
 /// 並列に解析する 1 フレーム分の入力。
 struct Task<'a> {
@@ -221,6 +254,8 @@ struct Task<'a> {
     qp: i32,
     refs: Vec<Arc<RefFrame>>,
     fz: Arc<Frozen>,
+    /// 32x32 ごとの qp の差
+    dqs: (usize, Vec<i8>),
 }
 
 /// 波状並列の RD 決定。64x64 ごとに周囲だけを切り出した小さな画像で探索し、結果を書き戻す。
@@ -263,7 +298,7 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         }
         let n = Node { x: x - x0, y: y - y0, lw: SB_VIDEO, lh: SB_VIDEO, bt: 0 };
         // 右隣の 64x64 は枠の外と同じ扱いにならないよう、幅は画像全体の端でだけ切る
-        let mut sr = Search { pic, org: &o, m: &t.fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx[k].as_ref(), hint: Default::default(), guide: cx[k].as_ref().map_or(vec![], |c| c.guide(x, y)) };
+        let mut sr = Search { pic, org: &o, m: &t.fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx[k].as_ref(), hint: Default::default(), guide: cx[k].as_ref().map_or(vec![], |c| c.guide(x, y)), dqs: &t.dqs };
         let (_, tree) = sr.node(&n, f32::MAX).expect("search always finds a tree");
         let pic = sr.pic;
         let mut g = glob[k].lock().unwrap();
@@ -409,6 +444,8 @@ struct Ready {
 struct Gop {
     f: Vec<(i32, Frame)>,
     base: i32,
+    /// フレームごとの、32x32 ごとの qp の差。最後の要素は `base` のフレームのもの
+    dqs: Vec<(usize, Vec<i8>)>,
     /// 1 つ前の GOP の B と同時に解析した I / P
     anchor: Option<Ready>,
 }
@@ -430,6 +467,8 @@ pub struct Encoder {
     job: Option<Job>,
     /// 以下は `cfg.rd` の経路だけが使う
     gop: Option<Gop>,
+    /// 直前の I / P の縮小した原画
+    prev: Option<(Plane, Plane)>,
     gjob: Option<GopJob>,
     out: Vec<Coded>,
     /// 学習用に構文を記録する
@@ -444,7 +483,7 @@ fn frozen() -> &'static Frozen {
 
 impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
-        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, gjob: None, out: vec![], record: false }
+        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, gop: None, prev: None, gjob: None, out: vec![], record: false }
     }
 
     fn finish_job(&mut self) {
@@ -489,7 +528,18 @@ impl Encoder {
         let base = self.last;
         if self.cfg.rd && self.cfg.fast.is_some() {
             self.last = *poc;
-            let mut next = Gop { f: v, base, anchor: None };
+            let mut p: Vec<(Plane, Plane)> = vec![(Plane::default(), Plane::default()); v.len()];
+            fast::par_chunks(&mut p, 1, |i, p| p[0] = (fast::half_size(&v[i].1.p[0]), fast::small(&v[i].1.p[0])));
+            let last = p.last().unwrap().clone();
+            let mut dqs = vec![];
+            if let (Some(b), true) = (self.prev.take(), self.cfg.aq > 0.0) {
+                let _t = section("importance");
+                p.insert(0, b);
+                dqs = fast::importance(&p, self.cfg.aq);
+                dqs.rotate_left(1);
+            }
+            self.prev = Some(last);
+            let mut next = Gop { f: v, base, anchor: None, dqs };
             if let Some(g) = self.gop.take() {
                 self.code_ahead(g, Some(&mut next));
             }
@@ -518,7 +568,12 @@ impl Encoder {
         let mut next = next;
         let ahead_f = next.as_mut().map_or(vec![], |n| std::mem::take(&mut n.f));
         let pool: Vec<&(i32, Frame)> = g.f.iter().chain(&ahead_f).collect();
-        let anchor = g.anchor.take().unwrap_or_else(|| self.analyze_set(&[(&g.f[nb], g.base, 0, true)], &pool).pop().unwrap());
+        let of = |g: &Gop, i: usize| g.dqs.get(i).cloned().unwrap_or_default();
+        let anchor = g.anchor.take().unwrap_or_else(|| {
+            // 先頭の I フレームは、次の GOP からの参照で決める
+            let d = if g.dqs.is_empty() { next.as_ref().and_then(|n| n.dqs.last().cloned()).unwrap_or_default() } else { of(&g, nb) };
+            self.analyze_set(&[(&g.f[nb], g.base, 0, true)], &pool, &[d]).pop().unwrap()
+        });
         self.dpb.push(anchor.rec.clone(), true);
         let intra = anchor.ty == FrameType::I;
         // 符号化順の (番号, 深さ, 参照されるか)
@@ -538,11 +593,13 @@ impl Encoder {
         for d in 1..=deep {
             let id: Vec<&(usize, usize, bool)> = ord.iter().filter(|o| o.1 == d).collect();
             let mut set: Vec<(&(i32, Frame), i32, usize, bool)> = id.iter().map(|o| (&g.f[o.0], base, d, o.2)).collect();
+            let mut dq: Vec<(usize, Vec<i8>)> = id.iter().map(|o| of(&g, o.0)).collect();
             let ahead = d == deep && next.is_some();
             if let (true, Some(n)) = (ahead, &next) {
                 set.push((ahead_f.last().unwrap(), n.base, 0, true));
+                dq.push(of(n, ahead_f.len() - 1));
             }
-            let mut r = self.analyze_set(&set, &pool);
+            let mut r = self.analyze_set(&set, &pool, &dq);
             if ahead {
                 next.as_mut().unwrap().anchor = r.pop();
             }
@@ -576,8 +633,9 @@ impl Encoder {
                 e.trace = record.then(Trace::default);
                 let (w, h) = (r.rec.f.p[0].w, r.rec.f.p[0].h);
                 let mut un = Units::new(w, h);
+                let mut dq = 0;
                 for (n, t) in sbs(w, h, SB_VIDEO).zip(&mut r.trees) {
-                    write_tree(&mut e, &mut un, &r.fc, &n, t);
+                    write_tree(&mut e, &mut un, &r.fc, &mut dq, &n, t);
                 }
                 let (stat, trace) = (e.stat, e.trace.take());
                 let (b, m) = e.finish_with_model();
@@ -597,7 +655,7 @@ impl Encoder {
     }
 
     /// 互いに参照しないフレームをまとめて解析し、復元する。入力は (画像, 直前の I / P, 深さ, 参照されるか)。
-    fn analyze_set(&self, set: &[(&(i32, Frame), i32, usize, bool)], pool: &[&(i32, Frame)]) -> Vec<Ready> {
+    fn analyze_set(&self, set: &[(&(i32, Frame), i32, usize, bool)], pool: &[&(i32, Frame)], dqs: &[(usize, Vec<i8>)]) -> Vec<Ready> {
         let cfg = &self.cfg;
         let mut copies: Vec<Option<Ready>> = vec![];
         let mut tasks = vec![];
@@ -620,7 +678,7 @@ impl Encoder {
                 Some(fast::denoise(&f.1, f.0, &near, (cfg.qp + off).clamp(0, 127), k, cfg.fast.unwrap(), frozen()))
             })
             .collect();
-        for (&(f, base, depth, refd), cl) in set.iter().zip(&clean) {
+        for ((&(f, base, depth, refd), cl), dq) in set.iter().zip(&clean).zip(dqs) {
             let (poc, org) = (f.0, &f.1);
             let intra = depth == 0 && self.is_intra(poc);
             let refs = if intra { vec![] } else { self.dpb.refs(poc) };
@@ -635,7 +693,7 @@ impl Encoder {
             let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
             let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained_video())));
             let org = cl.as_ref().unwrap_or(org);
-            tasks.push(Task { org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, 127), refs, fz });
+            tasks.push(Task { org, small: fast::small(&org.p[0]), poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, 127), refs, fz, dqs: dq.clone() });
             copies.push(None);
         }
         let mut done = vec![];
@@ -704,7 +762,7 @@ impl Encoder {
             let mut pic = Pic::new(org.p[0].w, org.p[0].h, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
             let mut trees;
             if intra {
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, par: false };
                 trees = vec![];
                 let _t = section("I frame");
                 for n in sbs(org.p[0].w, org.p[0].h, SB) {
@@ -721,7 +779,7 @@ impl Encoder {
                 let _t = section("intra in P/B");
                 pic.rec = a.rec;
                 trees = a.trees;
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], dqs: &NO_DQ, par: false };
                 for (n, t) in sbs(org.p[0].w, org.p[0].h, SB).zip(&mut trees) {
                     s.finish_intra(&n, t);
                 }
@@ -763,7 +821,7 @@ impl Encoder {
                 e.trace = record.then(Trace::default);
                 let mut un = Units::new(w, h);
                 for (n, t) in sbs(w, h, SB).zip(&mut trees) {
-                    write_tree(&mut e, &mut un, &fc, &n, t);
+                    write_tree(&mut e, &mut un, &fc, &mut 0, &n, t);
                 }
                 e
             });
