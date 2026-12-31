@@ -137,7 +137,7 @@ mod tests {
             }
         }
         let o = f.clone();
-        apply(&mut f, 82, 86);
+        apply(&mut f, 656, 688);
         assert!(f.p[0].v == o.p[0].v);
         let var = |f: &Frame| (0..h / 2).flat_map(|y| (0..w / 2).map(move |x| (x, y))).map(|(x, y)| (f.p[1].v[y * w / 2 + x] as i32 - if x < 32 { 400 } else { 600 }).pow(2)).sum::<i32>();
         assert!(var(&f) * 4 < var(&o), "{} {}", var(&f), var(&o));

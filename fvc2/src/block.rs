@@ -32,7 +32,7 @@ pub struct Pic<'a> {
 impl<'a> Pic<'a> {
     pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a RefPic>, dirtx: bool) -> Self {
         let nref = refr.len();
-        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false }, ox: 0, oy: 0, dq: 0, color: false, cflat: 0, bank: crate::dict::Bank::fixed() }
+        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false, tools: false }, ox: 0, oy: 0, dq: 0, color: false, cflat: 0, bank: crate::dict::Bank::fixed() }
     }
     pub fn step(&self, pl: usize) -> i32 {
         step((if pl == 0 { self.qp } else { self.cqp - self.cflat }) + self.dq * DQ_STEP)
@@ -89,6 +89,9 @@ impl<'a> Pic<'a> {
                 let (cx, cy) = (n.x + self.ox + n.w() / 2, n.y + self.oy + n.h() / 2);
                 predict::warp(&r.p[pl], (n.x + self.ox) >> c, (n.y + self.oy) >> c, w, h, cx as i32, cy as i32, (s.mv.0 as i32, s.mv.1 as i32), &s.wp, pl > 0, out);
                 return;
+            }
+            if s.ft >= TAP4 && pl == 0 {
+                return predict::motion_taps(&r.p[0], n.x + self.ox, n.y + self.oy, w, h, (s.mv.0 as i32, s.mv.1 as i32), s.ft == TAP16, out);
             }
             if s.ft > 0 && pl == 0 {
                 return predict::motion_dict(&r.p[0], n.x + self.ox, n.y + self.oy, w, h, (s.mv.0 as i32, s.mv.1 as i32), &self.bank.sets[s.ft as usize], out);
@@ -162,6 +165,8 @@ impl<'a> Pic<'a> {
         let c = (pl > 0) as usize;
         let m = |s: Src, out: &mut Vec<i32>| if s.warped() {
             predict::warp(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, ce.0 + self.ox as i32, ce.1 + self.oy as i32, (s.mv.0 as i32, s.mv.1 as i32), &s.wp, pl > 0, out)
+        } else if s.ft >= TAP4 && pl == 0 {
+            predict::motion_taps(&self.refr[s.rf as usize].p[0], r.0 + self.ox, r.1 + self.oy, r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), s.ft == TAP16, out)
         } else if s.ft > 0 && pl == 0 {
             predict::motion_dict(&self.refr[s.rf as usize].p[0], r.0 + self.ox, r.1 + self.oy, r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), &self.bank.sets[s.ft as usize], out)
         } else {
@@ -231,12 +236,12 @@ pub fn flatness(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32, wide
 
 /// 色を重く見る度合い (0..=256)。平らさの二乗で、低いレートほど強い。
 fn color_depth(qp: i32, f: i32) -> i32 {
-    f * f * (qp - 60).clamp(0, 16) >> 8
+    f * f * (qp - 480).clamp(0, 128) >> 11
 }
 
 /// 平らなブロックで色差の qp を下げる量。低いレートでだけ、平らさの二乗で効く。
 fn color_offset(p: &Plane, x: usize, y: usize, w: usize, h: usize, qp: i32) -> i32 {
-    (12 * color_depth(qp, flatness(p, x, y, w, h, qp, 1))) >> 8
+    (96 * color_depth(qp, flatness(p, x, y, w, h, qp, 1))) >> 8
 }
 
 /// a = (w a + (8 - w) b) / 8
@@ -279,6 +284,8 @@ pub struct Effort {
     pub far: bool,
     /// 調べる補間フィルターの数 (動画)
     pub filt: usize,
+    /// 調べる道具 (`tools::E8` などの和)
+    pub tools: u8,
 }
 
 pub struct Search<'a, 'b> {
@@ -296,10 +303,12 @@ pub struct Search<'a, 'b> {
     pub hint: [Src; 2],
     /// 速い見積もりによる分割 (最上位ブロックの中の 8x8 ごとの葉の log2 と動き)
     pub guide: Vec<(u8, Src)>,
+    /// `guide` の 1 辺の数
+    pub gs: usize,
     /// 32x32 ごとの qp の差 (全体の幅, 値)。空なら使わない
     pub dqs: &'b (usize, Vec<i8>),
     /// 調べる補間フィルターの番号
-    pub flist: &'b [u8],
+    pub flist: &'b [u16],
     pub me: Option<&'b crate::fast::Ctx<'b>>,
 }
 
@@ -446,7 +455,10 @@ impl Search<'_, '_> {
     }
 
     fn guide_at(&self, x: usize, y: usize) -> (u8, Src) {
-        self.guide[(y + self.pic.oy) / 8 % 8 * 8 + (x + self.pic.ox) / 8 % 8]
+        {
+            let s = self.gs;
+            self.guide[(y + self.pic.oy) / 8 % s * s + (x + self.pic.ox) / 8 % s]
+        }
     }
 
     fn pred_bits(&self, n: &Node, src: [Src; 2], blend: u8) -> f32 {
@@ -847,7 +859,7 @@ impl Search<'_, '_> {
         // 周囲の予測の継承と、動き推定の出発点
         let (x, y) = (n.x as i32, n.y as i32);
         let nref = self.pic.fc.nref;
-        let mut start: [Vec<(i32, i32)>; 4] = Default::default();
+        let mut start: [Vec<(i32, i32)>; MAX_REFS] = Default::default();
         for (a, b) in [(x - 1, y + h as i32 - 1), (x + w as i32 - 1, y - 1), (x + w as i32, y - 1), (x - 1, y - 1)] {
             let Some(u) = self.pic.un.near(a, b, n).filter(|u| u.mode == MODE_INTER) else { continue };
             for s in u.src[..1 + (u.blend > 0) as usize].iter().filter(|s| s.mode == MODE_INTER) {
@@ -1192,7 +1204,7 @@ impl Search<'_, '_> {
                     .map(|&(i, sp)| {
                         let b = bits[[2, 3, 1][i]];
                         sc.spawn(move || {
-                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], dqs: me.dqs, flist: me.flist, par: me.par && n.lw.min(n.lh) > 5 };
+                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], gs: 1, dqs: me.dqs, flist: me.flist, par: me.par && n.lw.min(n.lh) > 5 };
                             let mut j = b;
                             let mut v = vec![];
                             for c in n.children(sp) {

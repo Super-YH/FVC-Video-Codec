@@ -175,7 +175,7 @@ pub fn apply(f: &Frame, un: &Units, qp: i32) -> Option<Frame> {
                 l(0, 0), l(1, 0), l(0, 1), l(1, 1),
                 (f.p[1].at(i, y) - 512) * 4,
                 (f.p[2].at(i, y) - 512) * 4,
-                (qp - 80) * 64,
+                (qp - 640) * 8,
                 if ev { one } else { 0 },
                 if eh { one } else { 0 },
                 if u.nb[0] > 0 { one } else { 0 },

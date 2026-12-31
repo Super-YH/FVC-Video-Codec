@@ -160,7 +160,7 @@ struct Sample {
     o: [f32; 256],
     r: Vec<(Vec<f32>, usize, usize)>,
     w: f32,
-    ft: u8,
+    ft: u16,
 }
 
 /// 符号化の済んだフレームから、新しいフィルターを作る。送るビットに見合うものだけを返す。
@@ -172,7 +172,7 @@ pub fn learn(org: &Plane, un: &Units, refs: &[&RefPlane], bank: &Bank, st: f32) 
         for x in (0..un.w / 2 * 2).step_by(2) {
             let u = &un.v[y * un.w + x];
             let k = 1 + (u.blend > 0) as usize;
-            if u.mode == MODE_INTER && u.lw >= 4 && u.lh >= 4 && u.src[..k].iter().all(|s| s.mode == MODE_INTER && !s.warped()) {
+            if u.mode == MODE_INTER && u.lw >= 4 && u.lh >= 4 && u.src[..k].iter().all(|s| s.mode == MODE_INTER && !s.warped() && s.ft < SIZE as u16) {
                 pos.push((x * 8, y * 8, u));
             }
         }

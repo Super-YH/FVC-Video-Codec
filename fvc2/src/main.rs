@@ -15,7 +15,7 @@ Usage:
   fvc2 info <input.fv2>                                      list the frames in a file
 
 Rate control:
-  -q, --qp N           quantizer, 0-127 (default 64; +8 doubles the step size)
+  -q, --qp N           quantizer, 0-1024 (default 512; +64 doubles the step size)
   --target-bytes N     still images only: best quality that fits in N bytes
 
 Speed / quality:
@@ -25,7 +25,7 @@ Speed / quality:
                        (still images default to slower; from slow upwards they
                        also use the learned loop filter)
   --filter MODE        none | deblock | restore | learned  override the preset's loop filter
-  --cqp N              chroma quantizer offset (default 4)
+  --cqp N              chroma quantizer offset, steps of 4 (default 32)
   --lambda X           rate-distortion multiplier (default 0.09 video, 0.11 still)
 
 Video:
@@ -86,6 +86,10 @@ struct Opt {
     qpoff: Option<Vec<i32>>,
     no_denoise: bool,
     no_flat: bool,
+    no_scenecut: bool,
+    gop_auto: bool,
+    refs: Option<usize>,
+    sb: usize,
     aq: Option<f32>,
     target: Option<usize>,
     frames: Option<usize>,
@@ -109,8 +113,8 @@ fn opts(a: &[String]) -> R<Opt> {
         match k.as_str() {
             "-q" | "--qp" => {
                 let q = num(k, v()?)?;
-                if !(0..=127).contains(&q) {
-                    return Err("--qp must be between 0 and 127".into());
+                if !(0..=1024).contains(&q) {
+                    return Err("--qp must be between 0 and 1024".into());
                 }
                 o.qp = Some(q);
             }
@@ -138,11 +142,30 @@ fn opts(a: &[String]) -> R<Opt> {
             "--no-flat" => o.no_flat = true,
             "--no-denoise" => o.no_denoise = true,
             "--gop" => {
-                o.gop = Some(num(k, v()?)?);
-                if !matches!(o.gop, Some(1 | 2 | 4 | 8 | 16 | 32)) {
-                    return Err("--gop must be 1, 2, 4, 8, 16 or 32".into());
+                let s = v()?;
+                let (a, n) = s.split_once(':').unwrap_or((s, "32"));
+                o.gop_auto = a == "auto";
+                o.gop = Some(num(k, if o.gop_auto { n } else { a })?);
+                if !matches!(o.gop, Some(1..=64)) {
+                    return Err("--gop must be 1-64, auto or auto:MAX".into());
                 }
             }
+            "--refs" => {
+                o.refs = Some(num(k, v()?)?);
+                if !matches!(o.refs, Some(1..=8)) {
+                    return Err("--refs must be 1-8".into());
+                }
+            }
+            "--sb" => {
+                o.sb = match v()?.as_str() {
+                    "auto" => 0,
+                    "64" => 6,
+                    "128" => 7,
+                    "256" => 8,
+                    _ => return Err("--sb must be 64, 128, 256 or auto".into()),
+                }
+            }
+            "--no-scenecut" => o.no_scenecut = true,
             "--target-bytes" => o.target = Some(num(k, v()?)?),
             "--frames" => o.frames = Some(num(k, v()?)?),
             "--seek" => o.seek = num(k, v()?)?,
@@ -158,9 +181,9 @@ fn opts(a: &[String]) -> R<Opt> {
 
 fn config(o: &Opt, video: bool) -> (Config, String) {
     let name = o.preset.clone().unwrap_or(if video { "slow" } else { "slower" }.into());
-    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 };
-    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 };
-    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes } else { 0 }, far: bi > 0, filt: if bi > 0 { 12 } else { 0 } };
+    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 };
+    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 };
+    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes } else { 0 }, far: bi > 0, filt: if bi > 0 { 12 } else { 0 }, tools: if bi > 0 { 15 } else { 0 } };
     let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
     let (effort, fast) = match name.as_str() {
         // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路
@@ -179,8 +202,8 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
     };
     let d = Config::default();
     let c = Config {
-        qp: o.qp.unwrap_or(64),
-        cqp_off: o.cqp.unwrap_or(d.cqp_off),
+        qp: o.qp.unwrap_or(512),
+        cqp_off: o.cqp.unwrap_or(d.cqp_off) / 4 * 4,
         effort,
         lambda: o.lambda.unwrap_or(if video { 0.09 } else { d.lambda }),
         filter: o.filter.unwrap_or(if fast.is_none() { 1 } else if effort.fast { 2 } else { 3 }),
@@ -190,9 +213,13 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         color: !effort.fast && !o.no_flat,
         repaint: !effort.fast && !o.no_flat,
         aq: o.aq.unwrap_or(1.8),
+        refs: o.refs.unwrap_or(d.refs),
+        sb: o.sb,
+        gop_auto: video && o.gop_auto,
+        scenecut: video && !o.no_scenecut,
         rd: fast.is_some() && !effort.fast,
         gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 16 }) } else { 1 },
-        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-5, 3, 5, 7, 8, 9] } else if video { [-5, 3, 6, 9, 11, 12] } else { [0; 6] },
+        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-40, 24, 40, 56, 64, 72] } else if video { [-40, 24, 48, 72, 88, 96] } else { [0; 6] },
         ..d
     };
     (c, name)
@@ -266,10 +293,10 @@ fn enc(a: &[String]) -> R<()> {
         println!("Input  : {input}  {w}x{h}  {rate:.3} fps  4:2:0 8-bit{}", if total > 0 { format!("  {total} frames ({})", hms(total as f64 / rate)) } else { String::new() });
         println!("Output : {output}");
         describe(&cfg, &name);
-        println!("GOP    : I every {} frames, group of {}, qp offsets I {:+} / B {:?}", if cfg.keyint > 0 { cfg.keyint.to_string() } else { "-".into() }, cfg.gop, cfg.qp_off[0], &cfg.qp_off[1..]);
+        println!("GOP    : I every {} frames, group of {}{}, {} references, qp offsets I {:+} / B {:?}", if cfg.keyint > 0 { cfg.keyint.to_string() } else { "-".into() }, if cfg.gop_auto { "up to " } else { "" }, cfg.gop, cfg.refs, cfg.qp_off[0], &cfg.qp_off[1..]);
     }
     let mut out = BufWriter::new(File::create(output)?);
-    let hd = seq_header(w, h, fps);
+    let hd = seq_header(w, h, fps, cfg.refs);
     out.write_all(&hd)?;
     let t0 = Instant::now();
     // 読み込みは別スレッド
@@ -373,7 +400,7 @@ impl Stats {
         let fps = self.n as f64 / self.t0.elapsed().as_secs_f64();
         if o.verbose {
             let q = if p.is_empty() { String::new() } else { format!("  PSNR Y {:6.2} U {:6.2} V {:6.2}", p[0], p[1], p[2]) };
-            println!("frame {:5}  {:<4}  qp {:3}  {:8} bytes{q}  {:7.1} kbps  {fps:6.1} fps", c.poc, tname(c.ty), c.qp, c.data.len(), self.kbps());
+            println!("frame {:5}  {:<4}  qp {:4}  {:8} bytes{q}  {:7.1} kbps  {fps:6.1} fps", c.poc, tname(c.ty), c.qp, c.data.len(), self.kbps());
         } else if self.tty && self.last.elapsed().as_millis() > 200 {
             self.last = Instant::now();
             let left = if self.total > 0 { format!("[{:5.1}%] {}/{}", self.n as f64 * 100.0 / self.total as f64, self.n, self.total) } else { format!("{}", self.n) };
@@ -434,7 +461,7 @@ fn enc_still(input: &str, output: &str, o: &Opt) -> R<()> {
         encode_still_target(&f, &cfg, t)
     } else {
         let c = encode_still(&f, &cfg);
-        let mut d = seq_header(rgb.w, rgb.h, (0, 1));
+        let mut d = seq_header(rgb.w, rgb.h, (0, 1), 1);
         d.extend(&c.data);
         (d, c.rec.f.resized(rgb.w, rgb.h), c.qp, c.stat)
     };
@@ -503,9 +530,9 @@ fn info(p: &str) -> R<()> {
     File::open(p)?.read_to_end(&mut b)?;
     let d = Decoder::new(&b)?;
     println!("{p}: {}x{}, {} fps, {}", d.w, d.h, if d.fps.0 == 0 { "still, 0".into() } else { format!("{:.3}", d.fps.0 as f64 / d.fps.1.max(1) as f64) }, size(b.len()));
-    println!("frame  type  ref   qp  filter     bytes  new filters");
+    println!("frame  type  ref   qp  filter     bytes  superblock  new filters");
     for f in d.frames()? {
-        println!("{:5}  {:<4}  {:<3}  {:3}  {:<8}  {:6}  {}", f.poc, tname(f.ty), if f.refd { "yes" } else { "" }, f.qp, FILTERS.get(f.filter as usize).unwrap_or(&"?"), f.bytes, if f.filters > 0 { f.filters.to_string() } else { String::new() });
+        println!("{:5}  {:<4}  {:<3}  {:3}  {:<8}  {:6}  {:10}  {}", f.poc, tname(f.ty), if f.refd { "yes" } else { "" }, f.qp, FILTERS.get(f.filter as usize).unwrap_or(&"?"), f.bytes, f.sb, if f.filters > 0 { f.filters.to_string() } else { String::new() });
     }
     Ok(())
 }
@@ -541,7 +568,7 @@ fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 fn dump(out: &str, a: &[String]) -> R<()> {
     let o = opts(a)?;
     let (cfg, _) = config(&o, false);
-    let qps = env_list("FVC2_QPS", &[80]);
+    let qps = env_list("FVC2_QPS", &[640]);
     let w = std::sync::Mutex::new(BufWriter::new(File::create(out)?));
     parallel(o.pos.len() * qps.len(), |k| {
         let (f, q) = (load(&o.pos[k / qps.len()]).unwrap(), qps[k % qps.len()]);
@@ -562,7 +589,7 @@ fn dump(out: &str, a: &[String]) -> R<()> {
 /// 確率モデルの実験用: フレームごとの (種類, ビットの文脈の列) を 16 ビット単位で書き出す。
 fn traces(out: &str, a: &[String]) -> R<()> {
     let o = opts(a)?;
-    let vq = env_list("FVC2_VQPS", &[56, 66, 76]);
+    let vq = env_list("FVC2_VQPS", &[448, 528, 608]);
     let cap = env_list("FVC2_CAP", &[100_000])[0] as usize;
     let mut w = BufWriter::new(File::create(out)?);
     for (k, p) in o.pos.iter().enumerate() {
@@ -604,8 +631,8 @@ fn traces(out: &str, a: &[String]) -> R<()> {
 /// 学習用の画像 (.ppm) と動画 (.y4m) を実際に符号化し、その統計で確率モデルの初期値を作る。
 fn train(out: &str, a: &[String]) -> R<()> {
     let o = opts(a)?;
-    let qps = env_list("FVC2_QPS", &[76, 86]);
-    let vq = env_list("FVC2_VQPS", &[56, 68, 80]);
+    let qps = env_list("FVC2_QPS", &[608, 688]);
+    let vq = env_list("FVC2_VQPS", &[448, 544, 640]);
     let rounds = env_list("FVC2_ROUNDS", &[2])[0];
     if let Some(p) = o.pos.iter().find(|p| !std::path::Path::new(p).is_file()) {
         return Err(format!("no such file: {p}").into());

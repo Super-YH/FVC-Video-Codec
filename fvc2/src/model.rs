@@ -6,8 +6,13 @@ use crate::transform;
 
 /// 最上位ブロックの大きさ (log2)。
 pub const SB: usize = 8;
-/// 動画の RD 決定で使う最上位ブロック (log2)。波状並列のため 256 より小さくする。
+/// 動画の RD 決定で使う最上位ブロック (log2) の最小値。フレームごとに 6..=8 から選ぶ。
 pub const SB_VIDEO: usize = 6;
+/// 参照の最大数 (ブロックバッファーを含む)。
+pub const MAX_REFS: usize = 9;
+/// `Src::ft` の特別な値: 4 タップと 16 タップ (0: 8 タップ、1..256: 辞書)
+pub const TAP4: u16 = 256;
+pub const TAP16: u16 = 257;
 /// 最小ブロック (log2)。
 pub const MINB: usize = 3;
 
@@ -42,7 +47,7 @@ pub struct Units {
     pub ox: usize,
     pub oy: usize,
     /// 参照フレームまでの時間の距離 (過去が正)
-    pub dist: [i32; 4],
+    pub dist: [i32; MAX_REFS],
     /// 参照フレームの動き場 (16x16 ごと、画像全体) と、その動きの時間の距離
     pub tm: Option<(std::sync::Arc<Vec<(i16, i16)>>, i32)>,
     pub tw: usize,
@@ -50,11 +55,11 @@ pub struct Units {
 
 impl Units {
     pub fn new(w: usize, h: usize) -> Self {
-        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; 4], tm: None, tw: 0 }
+        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; MAX_REFS], tm: None, tw: 0 }
     }
     /// 時間の距離に比例させた動き。
     fn scale(&self, mv: (i16, i16), from: i32, rf: u8) -> (i16, i16) {
-        let to = self.dist[rf as usize & 3];
+        let to = self.dist[rf as usize % MAX_REFS];
         if from == 0 || from == to {
             return mv;
         }
@@ -230,7 +235,7 @@ pub struct Src {
     /// `mv` はブロックの中心での動き。
     pub wp: [i16; 6],
     /// 補間フィルターの辞書の番号 (輝度、変形のないとき)。2 つの参照元で共通
-    pub ft: u8,
+    pub ft: u16,
 }
 
 /// 変形の係数の範囲。
@@ -412,7 +417,7 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
     let mut o = Src { mode: MODE_INTER, ..src };
     if nref > 1 {
         let c = match first {
-            Some(f) => 192 + f.rf as u32,
+            Some(f) => 192 + f.rf.min(3) as u32,
             None => {
                 let r = |u: Option<&Unit>| u.map_or(3, |u| if u.mode == MODE_INTER { u.src[0].rf.min(2) as u32 } else { 2 });
                 128 + r(l) * 4 + r(a)
@@ -421,10 +426,17 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
         let far = nref > 2 && s.bit(Cls::Inter, &[208 + c - 128, 208 + c - 128, 201], 10, (o.rf >= 2) as u32) != 0;
         o.rf = if !far {
             s.bit(Cls::Inter, &[c, c, 200], 4, o.rf as u32 & 1) as u8
-        } else if nref > 3 {
-            2 + s.bit(Cls::Inter, &[202, 202, 202], 11, o.rf as u32 & 1) as u8
         } else {
-            2
+            // 3 枚目以降は単項符号
+            let mut k = 2;
+            while k + 1 < nref {
+                let c = 200 + k.min(7) as u32;
+                if s.bit(Cls::Inter, &[c, c, c], 11, (o.rf as usize > k) as u32) == 0 {
+                    break;
+                }
+                k += 1;
+            }
+            k as u8
         };
     } else {
         o.rf = 0;
@@ -438,7 +450,7 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
     }
     if un.warp && pl.is_none() && f(a).is_none() {
         // 同じ参照の動きが周囲になければ、別の参照の動きや時間方向の動きを距離に合わせて使う
-        pl = [l, a].into_iter().flatten().find(|u| u.mode == MODE_INTER).map(|u| un.scale(u.src[0].mv, un.dist[u.src[0].rf as usize & 3], rf)).or_else(|| un.temporal(n, rf));
+        pl = [l, a].into_iter().flatten().find(|u| u.mode == MODE_INTER).map(|u| un.scale(u.src[0].mv, un.dist[u.src[0].rf as usize % MAX_REFS], rf)).or_else(|| un.temporal(n, rf));
     }
     code_mv(s, pl, f(a), &mut o.mv);
     if un.warp && warp_ok(n) {
@@ -458,7 +470,7 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
 }
 
 /// 辞書の番号。0 (基準) かどうかと、8 ビットの 2 分木。
-fn code_filter<S: Bits>(s: &mut S, n: &Node, l: Option<&Unit>, a: Option<&Unit>, v: u8) -> u8 {
+fn code_filter<S: Bits>(s: &mut S, n: &Node, l: Option<&Unit>, a: Option<&Unit>, v: u16) -> u16 {
     let f = |u: Option<&Unit>| u.map_or(0, |u| u.src[0].ft as u32);
     let (fl, fa) = (f(l), f(a));
     let c = (fl != 0) as u32 + (fa != 0) as u32;
@@ -466,9 +478,14 @@ fn code_filter<S: Bits>(s: &mut S, n: &Node, l: Option<&Unit>, a: Option<&Unit>,
     if s.bit(Cls::Inter, &[896 + c, 896 + sz, 960 + c + 3 * sz], 12, (v != 0) as u32) == 0 {
         return 0;
     }
-    let near = if fl != 0 { fl } else { fa };
-    let t = tree(s, Cls::Mvd, 8, v as u32, |t| [2048 + t, 2304 + ((t * 5 + near * 37) & 255)], |i| 27 + (i > 5) as u32 + 2 * (near != 0) as u32);
-    t.max(1) as u8
+    // 4 / 16 タップか、辞書か
+    let g = |f: u32| if f == 0 { 0 } else if f < TAP4 as u32 { 1 } else { f - TAP4 as u32 + 2 };
+    if s.bit(Cls::Tool, &[g(fl) + 4 * g(fa), 16 + sz], 0, (v >= TAP4) as u32) != 0 {
+        return TAP4 + s.bit(Cls::Tool, &[32 + g(fl) + 4 * g(fa), 48 + sz], 1, (v == TAP16) as u32) as u16;
+    }
+    let near = if fl != 0 { fl } else { fa } & 255;
+    let t = tree(s, Cls::Mvd, 8, v as u32 & 255, |t| [2048 + t, 2304 + ((t * 5 + near * 37) & 255)], |i| 27 + (i > 5) as u32 + 2 * (near != 0) as u32);
+    t.max(1) as u16
 }
 
 /// 変形の係数。遠近の項は有無を 1 ビットで送る。
@@ -604,11 +621,13 @@ pub struct FrameCtx {
     pub dirtx: bool,
     /// 動画: 学習した基底を使う
     pub ktx: bool,
+    /// 残差の道具と線画を使う
+    pub tools: bool,
 }
 
 /// ブロックごとの qp の差を送る単位 (log2) と、差の刻み。
 pub const DQ_LW: usize = 5;
-pub const DQ_STEP: i32 = 2;
+pub const DQ_STEP: i32 = 16;
 pub const DQ_MAX: i32 = 6;
 
 /// 差を先頭で送る節か。

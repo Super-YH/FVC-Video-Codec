@@ -545,6 +545,29 @@ pub fn half_planes(r: &RefPlane) -> [Vec<i16>; 3] {
     o
 }
 
+/// 16 タップ (Lanczos 8)、和 128。最初のタップは整数位置の 7 画素前。
+const LZ_LONG: [[i32; 16]; 4] = [[0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0], [0, 1, -2, 4, -7, 11, -22, 114, 38, -15, 9, -5, 3, -2, 1, 0], [0, 1, -3, 5, -8, 14, -26, 81, 81, -26, 14, -8, 5, -3, 1, 0], [0, 1, -2, 3, -5, 9, -15, 38, 114, -22, 11, -7, 4, -2, 1, 0]];
+
+/// 4 タップ (Keys、輪郭の行き過ぎが小さい) か 16 タップ (細かい模様を保つ) による輝度の平行移動。
+pub fn motion_taps(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), long: bool, out: &mut Vec<i32>) {
+    let (fx, fy) = ((mv.0 & 3) as usize, (mv.1 & 3) as usize);
+    if fx == 0 && fy == 0 {
+        return motion(r, x, y, w, h, mv, false, out);
+    }
+    let (px, py) = (x as i32 + (mv.0 >> 2), y as i32 + (mv.1 >> 2));
+    thread_local!(static T: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(vec![]) });
+    T.with_borrow_mut(|t| {
+        if long {
+            // 左上に 7 画素、右下に 8 画素が要る
+            let o = r.off(px - 4, py - 4, w + 8, h + 8);
+            interp(&r.v[o - 3 * r.s - 3..], r.s, w, h, &LZ_LONG[fx], &LZ_LONG[fy], 14, t, out)
+        } else {
+            let o = r.off(px, py, w, h);
+            interp(&r.v[o - r.s - 1..], r.s, w, h, &KEYS[2 * fx], &KEYS[2 * fy], 14, t, out)
+        }
+    })
+}
+
 /// 辞書のフィルターによる輝度の平行移動。整数の位置でもフィルターを掛ける。
 pub fn motion_dict(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), f: &crate::dict::Set, out: &mut Vec<i32>) {
     let o = r.off(x as i32 + (mv.0 >> 2), y as i32 + (mv.1 >> 2), w, h);

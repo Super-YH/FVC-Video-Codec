@@ -21,6 +21,12 @@ pub enum Cls {
     Blend,
     Mode2,
     Angle2,
+    /// 道具の種類とその設定
+    Tool,
+    /// E8 格子の係数
+    Lattice,
+    /// 線画
+    Line,
 }
 
 /// 種類ごとの (文脈表の大きさの一覧, 混合器の選択数)。
@@ -41,6 +47,9 @@ pub const CLASSES: &[(&[usize], usize)] = &[
     (&[512, 512, 512], 8),                    // Blend
     (&[1024, 1024], 8),                       // Mode2
     (&[4096, 4096], 32),                      // Angle2
+    (&[1024, 1024], 16),                      // Tool
+    (&[4096, 4096, 4096], 32),                // Lattice
+    (&[1024, 1024], 16),                      // Line
 ];
 const MAX_IN: usize = 7;
 
@@ -109,6 +118,8 @@ pub struct Model {
     base: Vec<([usize; MAX_IN], usize)>,
     pub limit: u8,
     pub lr: i32,
+    /// 付随情報のモデル
+    pub side: crate::ppm::Ppm,
 }
 
 impl Model {
@@ -131,7 +142,7 @@ impl Model {
                 }
             }
         }
-        Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 6 }
+        Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 6, side: Default::default() }
     }
 
     /// 組み込みの事前学習済み状態 (静止画用)。
@@ -286,6 +297,10 @@ impl Model {
 /// 構文の入出力。符号化・復号・符号量推定を同じ構文関数で行う。
 pub trait Bits {
     fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32;
+    /// 確率 (ビット 1、16 ビット) を直接与える。
+    fn raw(&mut self, _p: u32, v: u32) -> u32 {
+        v
+    }
     /// 復号中か (値の引数は無視される)。
     fn is_dec(&self) -> bool {
         false
@@ -302,6 +317,12 @@ pub struct Enc {
 impl Enc {
     pub fn new(m: Model) -> Self {
         Enc { m, syms: vec![], stat: [0.0; CLASSES.len()], trace: None }
+    }
+    /// 付随情報を列の先頭に置く (解析の後で決まる静止画の経路用)。
+    pub fn prepend(&mut self, b: &[u8]) {
+        let v = std::mem::take(&mut self.syms);
+        crate::ppm::put(self, b);
+        self.syms.extend(v);
     }
     pub fn finish(self) -> Vec<u8> {
         self.finish_with_model().0
@@ -332,6 +353,11 @@ impl Enc {
 }
 
 impl Bits for Enc {
+    fn raw(&mut self, p: u32, v: u32) -> u32 {
+        self.syms.push((p as u16, v as u8));
+        self.stat[Cls::Filt as usize] += cost_of(p, v) as f64;
+        v
+    }
     #[inline]
     fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32 {
         let mut st = [0; MAX_IN];
@@ -373,11 +399,10 @@ impl<'a> Dec<'a> {
     }
 }
 
-impl Bits for Dec<'_> {
+impl Dec<'_> {
+    /// 確率 p (ビット 1) の 1 ビットを rANS の状態から取り出す。
     #[inline]
-    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, _v: u32) -> u32 {
-        let mut st = [0; MAX_IN];
-        let (wi, p) = self.m.eval(cls, ctx, sel, &mut st);
+    fn take(&mut self, p: u32) -> u32 {
         let s = self.x & 0xffff;
         let v = (s < p) as u32;
         let (f, c) = if v != 0 { (p, 0) } else { (65536 - p, p) };
@@ -385,6 +410,19 @@ impl Bits for Dec<'_> {
         while self.x < 1 << 23 && self.pos <= self.d.len() + 64 {
             self.x = (self.x << 8) | self.byte();
         }
+        v
+    }
+}
+
+impl Bits for Dec<'_> {
+    fn raw(&mut self, p: u32, _v: u32) -> u32 {
+        self.take(p)
+    }
+    #[inline]
+    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, _v: u32) -> u32 {
+        let mut st = [0; MAX_IN];
+        let (wi, p) = self.m.eval(cls, ctx, sel, &mut st);
+        let v = self.take(p);
         self.m.update(cls, ctx, wi, &st, p, v);
         v
     }
@@ -483,5 +521,5 @@ impl Model {
 }
 
 const ALL: [Cls; CLASSES.len()] = [
-    Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt, Cls::Blend, Cls::Mode2, Cls::Angle2,
+    Cls::Split, Cls::Mode, Cls::Angle, Cls::CMode, Cls::Tx, Cls::Bands, Cls::K, Cls::Zero, Cls::Mag, Cls::Sign, Cls::Inter, Cls::Mvd, Cls::Filt, Cls::Blend, Cls::Mode2, Cls::Angle2, Cls::Tool, Cls::Lattice, Cls::Line,
 ];

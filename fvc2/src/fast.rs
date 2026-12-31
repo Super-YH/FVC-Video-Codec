@@ -514,8 +514,44 @@ impl Ctx<'_> {
         v
     }
 
-    /// (x, y) から始まる 64x64 の、動きだけで決めた分割。8x8 ごとの (葉の log2, 予測)。
-    pub fn guide(&self, x: usize, y: usize) -> Vec<(u8, Src)> {
+    /// (x, y) から始まる 1 辺 2^lw の、動きだけで決めた分割。8x8 ごとの (葉の log2, 予測)。
+    pub fn guide(&self, x: usize, y: usize, lw: usize) -> Vec<(u8, Src)> {
+        let k = 1usize << (lw - 6);
+        let s = 8 * k;
+        let mut o = vec![(3u8, Src::default()); s * s];
+        let mut top = vec![None; k * k];
+        for j in 0..k {
+            for i in 0..k {
+                let (gx, gy) = (x + 64 * i, y + 64 * j);
+                if gx >= self.w || gy >= self.h {
+                    continue;
+                }
+                let g = self.guide64(gx, gy);
+                top[j * k + i] = (g[0].0 == 6).then_some(g[0].1);
+                for (r, q) in g.chunks_exact(8).enumerate() {
+                    o[(8 * j + r) * s + 8 * i..][..8].copy_from_slice(q);
+                }
+            }
+        }
+        // 動きのほぼ同じ 64x64 の組は、大きな葉も調べる
+        let near = |a: &Src, b: &Src| a.mode == b.mode && a.rf == b.rf && (a.mv.0 - b.mv.0).abs() <= 2 && (a.mv.1 - b.mv.1).abs() <= 2;
+        for l in 7..=lw {
+            let m = 1usize << (l - 6);
+            for j in (0..k).step_by(m) {
+                for i in (0..k).step_by(m) {
+                    let a = top[j * k + i];
+                    if a.is_some_and(|a| (0..m * m).all(|t| top[(j + t / m) * k + i + t % m].is_some_and(|b| near(&a, &b)))) {
+                        for r in 8 * j..8 * (j + m) {
+                            o[r * s + 8 * i..][..8 * m].iter_mut().for_each(|v| v.0 = l as u8);
+                        }
+                    }
+                }
+            }
+        }
+        o
+    }
+
+    fn guide64(&self, x: usize, y: usize) -> Vec<(u8, Src)> {
         let mut st = State { y0: y, s: self.w / 8, mv: vec![(0, 0); 8 * (self.w / 8)], pred: (0, 0), buf: vec![] };
         let mut o = vec![(3u8, Src::default()); 64];
         fn walk(n: &Node, p: &PNode, x: usize, y: usize, o: &mut [(u8, Src)]) {
@@ -1171,6 +1207,26 @@ pub fn waves(nf: usize, bw: usize, bh: usize, f: impl Fn(usize, usize, usize) + 
             });
         }
     });
+}
+
+/// 縮小画像どうしの、動きを合わせた 1 画素あたりの誤差と、8x8 の中のばらつき。
+pub fn activity(a: &Plane, b: &Plane) -> (f32, f32) {
+    let (bw, cm) = coarse(a, b);
+    let r = predict::RefPlane::new(b, 32);
+    let (mut inter, mut intra, mut n) = (0u64, 0u64, 0u64);
+    for by in 0..a.h / 8 {
+        for bx in 0..a.w / 8 {
+            let o = &a.v[by * 8 * a.w + bx * 8..];
+            let m = cm.get(by * bw + bx).copied().unwrap_or((0, 0));
+            let q = r.off((bx * 8) as i32 + (m.0 >> 4) as i32, (by * 8) as i32 + (m.1 >> 4) as i32, 8, 8);
+            let avg = (0..8).map(|j| o[j * a.w..][..8].iter().map(|&v| v as i32).sum::<i32>()).sum::<i32>() >> 6;
+            intra += (0..8).map(|j| o[j * a.w..][..8].iter().map(|&v| (v as i32 - avg).unsigned_abs()).sum::<u32>()).sum::<u32>() as u64;
+            // 平らな所の明るさの違いも、動きでは説明できない誤差に数える
+            inter += sad(o, a.w, &r.v[q..], r.s, 8, 8) as u64;
+            n += 64;
+        }
+    }
+    (inter as f32 / n.max(1) as f32, intra as f32 / n.max(1) as f32)
 }
 
 /// 参照の元になるフレームの雑音を、動きを合わせた前後の原画との加重平均で減らす。

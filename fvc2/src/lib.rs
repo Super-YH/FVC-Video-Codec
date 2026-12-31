@@ -8,6 +8,7 @@ pub mod fast;
 pub mod filter;
 pub mod frame;
 pub mod model;
+pub mod ppm;
 pub mod predict;
 pub mod prof;
 pub mod repaint;

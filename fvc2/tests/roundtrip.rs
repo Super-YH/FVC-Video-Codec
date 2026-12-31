@@ -21,8 +21,9 @@ fn picture(w: usize, h: usize, t: usize) -> Frame {
 /// 戻り値は表示順の復元画像と種類。
 fn stream(fr: &[Frame], cfg: Config) -> (Vec<u8>, Vec<Frame>, Vec<FrameType>) {
     let (w, h) = (fr[0].p[0].w, fr[0].p[0].h);
+    let refs = cfg.refs;
     let mut e = Encoder::new(w, h, cfg);
-    let mut o = seq_header(w, h, (30, 1));
+    let mut o = seq_header(w, h, (30, 1), refs);
     let mut v: Vec<Coded> = fr.iter().flat_map(|f| e.push(f)).collect();
     v.extend(e.flush());
     v.iter().for_each(|c| o.extend(&c.data));
@@ -40,14 +41,14 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }][k];
     Config { qp, effort, ..Config::default() }
 }
 
 #[test]
 fn still_matches_encoder() {
     for (w, h) in [(8, 8), (97, 61), (264, 136), (1, 1)] {
-        for (q, k) in [(16, 0), (48, 1), (84, 1), (127, 0)] {
+        for (q, k) in [(128, 0), (384, 1), (672, 1), (1024, 0)] {
             let (d, r, _) = stream(&[picture(w, h, 0)], cfg(q, k));
             assert!(decode(&d).unwrap() == r, "{w}x{h} q{q}");
         }
@@ -58,10 +59,10 @@ fn still_matches_encoder() {
 fn video_matches_encoder() {
     let mut fr: Vec<Frame> = (0..4).map(|t| picture(120, 88, t)).collect();
     fr.push(fr[3].clone());
-    let (d, r, t) = stream(&fr, cfg(64, 1));
+    let (d, r, t) = stream(&fr, cfg(512, 1));
     assert_eq!(t[..4], [FrameType::I, FrameType::P, FrameType::P, FrameType::P]);
     assert!(decode(&d).unwrap() == r);
-    let (d, r, t) = stream(&fr, Config { gop: 4, ..cfg(64, 1) });
+    let (d, r, t) = stream(&fr, Config { gop: 4, ..cfg(512, 1) });
     assert_eq!(t[..4], [FrameType::I, FrameType::B, FrameType::B, FrameType::B]);
     assert!(decode(&d).unwrap() == r);
 }
@@ -72,14 +73,14 @@ fn realtime_path_matches_encoder() {
     use fvc2::fast::FastCfg;
     for (w, h) in [(120, 88), (333, 211), (16, 16), (8, 200)] {
         let fr: Vec<Frame> = (0..13).map(|t| picture(w, h, t)).collect();
-        for (qp, k) in [(20, 2), (64, 0), (64, 1), (90, 2), (20, 3), (70, 4)] {
+        for (qp, k) in [(160, 2), (512, 0), (512, 1), (720, 2), (160, 3), (560, 4)] {
             let (k, rd) = if k > 2 { (2, k - 2) } else { (k, 0) };
             let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, keep: rd as u8 * 2, rdoq: k > 1, satd: k > 0 });
             let effort = match rd {
-                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0 },
-                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd, far: rd > 1, filt: rd * 4 },
+                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 },
+                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd, far: rd > 1, filt: rd * 4, tools: 0 },
             };
-            let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-5, 4, 7, 9, 10, 11], keyint: 10, ..Config::default() };
+            let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-40, 32, 56, 72, 80, 88], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);
             assert_eq!(t[10], FrameType::I);
             assert!(w < 100 || t.contains(&FrameType::B) == (k > 0));
@@ -100,9 +101,9 @@ fn realtime_path_matches_encoder() {
 #[test]
 fn static_frame_is_copy() {
     let f = picture(64, 64, 0);
-    let (d, r, _) = stream(std::slice::from_ref(&f), cfg(40, 1));
+    let (d, r, _) = stream(std::slice::from_ref(&f), cfg(320, 1));
     // 復元画像そのものを次の入力にすると COPY になる
-    let (d2, r2, t) = stream(&[f, r[0].clone()], cfg(40, 1));
+    let (d2, r2, t) = stream(&[f, r[0].clone()], cfg(320, 1));
     assert_eq!(t[1], FrameType::Copy);
     assert_eq!(d2.len(), d.len() + 3);
     assert!(decode(&d2).unwrap() == r2);
@@ -111,7 +112,7 @@ fn static_frame_is_copy() {
 #[test]
 fn quality_improves_with_rate() {
     let f = picture(128, 96, 0);
-    let p: Vec<(usize, f64)> = [90, 60, 30].iter().map(|&q| { let (d, r, _) = stream(std::slice::from_ref(&f), cfg(q, 0)); (d.len(), psnr8(&f.p[0], &r[0].p[0])) }).collect();
+    let p: Vec<(usize, f64)> = [720, 480, 240].iter().map(|&q| { let (d, r, _) = stream(std::slice::from_ref(&f), cfg(q, 0)); (d.len(), psnr8(&f.p[0], &r[0].p[0])) }).collect();
     assert!(p[0].0 < p[1].0 && p[1].0 < p[2].0 && p[0].1 < p[1].1 && p[1].1 < p[2].1, "{p:?}");
     assert!(p[2].1 > 40.0);
 }
@@ -128,7 +129,7 @@ fn target_size_is_respected() {
 #[test]
 fn corrupt_input_does_not_panic() {
     let fr: Vec<Frame> = (0..2).map(|t| picture(72, 56, t)).collect();
-    let (d, _, _) = stream(&fr, cfg(56, 0));
+    let (d, _, _) = stream(&fr, cfg(448, 0));
     let mut s = 12345u32;
     for i in 0..300 {
         let mut b = d.clone();
@@ -167,8 +168,8 @@ fn turning_plane_matches_encoder() {
     let fr: Vec<Frame> = (0..10).map(view).collect();
     let fast = Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
     let run = |warp| {
-        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp, far: true, filt: 12 };
-        let c = Config { qp: 48, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-5, 4, 7, 9, 10, 11], ..Config::default() };
+        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp, far: true, filt: 12, tools: 0 };
+        let c = Config { qp: 384, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-40, 32, 56, 72, 80, 88], ..Config::default() };
         let (d, r, _) = stream(&fr, c);
         assert!(decode(&d).unwrap() == r, "warp {warp}");
         d.len()
@@ -203,8 +204,8 @@ fn filter_dictionary_matches_encoder() {
     let fr: Vec<Frame> = (0..17).map(view).collect();
     let fast = Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
     let run = |filt| {
-        let effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp: 0, far: true, filt };
-        let c = Config { qp: 40, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-5, 3, 6, 9, 11, 12], ..Config::default() };
+        let effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp: 0, far: true, filt, tools: 15 };
+        let c = Config { qp: 320, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-40, 24, 48, 72, 88, 96], ..Config::default() };
         let (d, r, _) = stream(&fr, c);
         assert!(decode(&d).unwrap() == r, "filt {filt}");
         let sent: usize = Decoder::new(&d).unwrap().frames().unwrap().iter().map(|f| f.filters).sum();
