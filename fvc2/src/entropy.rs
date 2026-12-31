@@ -535,14 +535,23 @@ impl Trace {
 }
 
 impl Model {
-    pub fn replay(&mut self, t: &Trace) {
+    /// 種類 0 の重みを、ほかの種類にも写す。
+    pub fn share(&mut self) {
+        for w in self.w.chunks_exact_mut(KINDS * MAX_IN) {
+            let (a, b) = w.split_at_mut(MAX_IN);
+            b.chunks_exact_mut(MAX_IN).for_each(|b| b.copy_from_slice(a));
+        }
+    }
+
+    /// `split`: 重みをフレームの種類ごとに学習する。
+    pub fn replay(&mut self, t: &Trace, split: bool) {
         let mut i = 0;
         while i < t.v.len() {
             let h = t.v[i];
             let cls = ALL[(h & 255) as usize];
             let n = CLASSES[cls as usize].0.len();
             let ctx = &t.v[i + 1..i + 1 + n];
-            self.kind = (h >> 9 & 3) as usize;
+            self.kind = if split { (h >> 9 & 3) as usize } else { 0 };
             let mut st = [0; MAX_IN];
             let (wi, p) = self.eval(cls, ctx, h >> 16, &mut st);
             self.update(cls, ctx, wi, &st, p, (h >> 8) & 1);

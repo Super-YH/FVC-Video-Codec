@@ -207,15 +207,15 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
     let name = o.preset.clone().unwrap_or(if video { "slow" } else { "slower" }.into());
     let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 };
     let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 };
-    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes } else { 0 }, far: bi > 0, filt: if bi > 0 { 12 } else { 0 }, tools: if bi > 0 { 15 } else { 0 } };
+    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: if bi > 0 { modes.div_ceil(2) } else { 0 }, far: bi > 0, filt: if bi > 0 { 12 } else { 0 }, tools: if bi > 0 { 15 } else { 0 } };
     let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
     let (mut effort, fast) = match name.as_str() {
         // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路
-        "fast" if video => (v(1, 0, 0, 0), rdme(1, 0.08, 8)),
-        "medium" if video => (v(1, 0, 0, 1), rdme(1, 0.065, 4)),
-        "slow" if video => (v(2, 0, 0, 1), rdme(1, 0.065, 3)),
-        "slower" if video => (v(3, 1, 1, 2), rdme(2, 0.035, 0)),
-        "veryslow" | "placebo" if video => (v(5, 2, 1, 4), rdme(2, 0.035, 0)),
+        "fast" if video => (v(2, 0, 0, 0), rdme(1, 0.065, 4)),
+        "medium" if video => (v(2, 0, 0, 1), rdme(1, 0.05, 3)),
+        "slow" if video => (v(4, 0, 0, 1), rdme(1, 0.035, 0)),
+        "slower" if video => (v(5, 1, 1, 2), rdme(2, 0.035, 0)),
+        "veryslow" | "placebo" if video => (v(8, 2, 1, 4), rdme(2, 0.035, 0)),
         "ultrafast" => (quick, Some(FastCfg { subpel: 0, small: false, ref2: true, round: 0.28, quiet: 0.07, keep: 0, rdoq: false, satd: false })),
         "fast" => (quick, Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.07, keep: 0, rdoq: false, satd: true })),
         "medium" => (quick, Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, keep: 0, rdoq: true, satd: true })),
@@ -697,17 +697,20 @@ fn train(out: &str, a: &[String]) -> R<()> {
         });
         let bits = |v: bool| -> f64 { res.iter().zip(&jobs).filter(|(_, j)| j.0.ends_with(".y4m") == v).flat_map(|(r, _)| r).map(|t| t.1).sum::<f64>() / 8.0 };
         println!("round {r}: stills {:.0} bytes, P frames {:.0} bytes", bits(false), bits(true));
-        // 並びの偏りを避けるため、順を混ぜて 2 周
+        // 並びの偏りを避けるため、順を混ぜる。重みは全種類で共通に学習してから、フレームの種類ごとに仕上げる
         let mut all: Vec<&(fvc2::entropy::Trace, f64)> = res.iter().flatten().collect();
         let mut s = 1u64;
         let mut m = Model::blank();
-        for lr in [24, 8] {
+        for (lr, split) in [(24, false), (8, false), (4, true)] {
             for i in (1..all.len()).rev() {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 all.swap(i, (s >> 33) as usize % (i + 1));
             }
             m.lr = lr;
-            all.iter().for_each(|t| m.replay(&t.0));
+            all.iter().for_each(|t| m.replay(&t.0, split));
+            if !split {
+                m.share();
+            }
         }
         std::fs::write(out, m.save())?;
         cur = m;
