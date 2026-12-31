@@ -10,4 +10,5 @@ pub mod model;
 pub mod predict;
 pub mod prof;
 pub mod residual;
+pub mod restore;
 pub mod transform;

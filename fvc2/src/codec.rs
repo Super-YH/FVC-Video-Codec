@@ -6,6 +6,7 @@ use crate::frame::{Frame, Plane};
 use crate::model::*;
 use crate::predict::{self, RefPic};
 use crate::prof::section;
+use crate::restore;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -391,6 +392,7 @@ struct Header {
     dpoc: i32,
     qp: i32,
     cqp: i32,
+    taps: restore::Taps,
     len: usize,
 }
 
@@ -410,7 +412,14 @@ fn parse_header(b: &[u8]) -> Result<Header, String> {
         cqp = (qp + g(len + 1)? - 64).clamp(0, 127);
         len += 2;
     }
-    Ok(Header { ty, dirtx: t & 4 != 0, filt: (t >> 3 & 3) as u8, refd: t & 32 != 0, sb: if t & 128 != 0 { SB_VIDEO } else { SB }, dpoc, qp, cqp, len })
+    let filt = (t >> 3 & 3) as u8;
+    let mut taps = [None; 3];
+    if filt == 3 {
+        let (v, n) = restore::read(&b[len..])?;
+        taps = v;
+        len += n;
+    }
+    Ok(Header { ty, dirtx: t & 4 != 0, filt, refd: t & 32 != 0, sb: if t & 128 != 0 { SB_VIDEO } else { SB }, dpoc, qp, cqp, taps, len })
 }
 
 pub struct Coded {
@@ -799,10 +808,11 @@ impl Encoder {
             enc = Some(e);
         }
         let t = section("filter");
-        let (rec, filt) = filtered(d.rec, &d.un, org, qp, cqp, cfg.filter);
+        let (rec, filt, extra) = filtered(d.rec, &d.un, org, qp, cqp, &cfg);
         drop(t);
         let t = section("reference");
-        let head = frame_header(ty, qp, &Config { dirtx: fc.dirtx, ..cfg.clone() }, filt, refd, dpoc);
+        let mut head = frame_header(ty, qp, &Config { dirtx: fc.dirtx, ..cfg.clone() }, filt, refd, dpoc);
+        head.extend(extra);
         let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
         let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist });
         if refd {
@@ -841,28 +851,44 @@ impl Encoder {
 /// 解析の済んだフレームにフィルターを掛け、参照用の画像を作る。
 fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let cqp = (t.qp + cfg.cqp_off).clamp(0, 127);
-    let (rec, filt) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg.filter);
+    let (rec, filt, extra) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
     let nref = t.refs.len();
     let (mvs, mdist) = if nref > 0 { (motion_field(&d.un, t.poc, &t.refs), t.poc - t.refs[0].poc) } else { (vec![], 0) };
     let mut head = frame_header(t.ty, t.qp, &Config { dirtx: false, ..cfg.clone() }, filt, t.refd, t.poc - t.base);
     head[0] |= 1 << 7; // 最上位ブロックは 64x64
+    head.extend(extra);
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
     Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true } }
 }
 
-/// ループフィルターを掛ける。学習済みフィルターは誤差が減るときだけ使う。
-fn filtered(rec: Frame, un: &Units, org: &Frame, qp: i32, cqp: i32, kind: u8) -> (Frame, u8) {
-    if kind > 0 {
-        let sse = |a: &Frame| -> i64 { (0..3).map(|p| a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
-        let e = if kind == 1 { sse(&rec) } else { i64::MAX };
-        if let Some(f) = fast::apply_filter(kind, rec.clone(), un, qp, cqp) {
-            if kind == 2 || sse(&f) < e {
-                return (f, kind);
+/// ループフィルターを掛ける。戻り値は (画像, 種類, 送る係数)。種類は 0 なし, 1 学習済み, 2 デブロック, 3 デブロックと線形フィルター。
+fn filtered(rec: Frame, un: &Units, org: &Frame, qp: i32, cqp: i32, cfg: &Config) -> (Frame, u8, Vec<u8>) {
+    let sse = |a: &Frame| -> i64 { (0..3).map(|p| a.p[p].v.iter().zip(&org.p[p].v).map(|(&x, &y)| (x as i64 - y as i64).pow(2)).sum::<i64>()).sum() };
+    match cfg.filter {
+        1 => {
+            if let Some(f) = crate::filter::apply(&rec, un, qp) {
+                if sse(&f) < sse(&rec) {
+                    return (f, 1, vec![]);
+                }
             }
+            (rec, 0, vec![])
+        }
+        0 => (rec, 0, vec![]),
+        k => {
+            let mut f = rec;
+            fast::deblock(&mut f, un, qp, cqp);
+            if k == 3 {
+                let l = lambda(cfg, qp);
+                let t = restore::fit(&f, org, [l; 3]);
+                if t.iter().any(|t| t.is_some()) {
+                    restore::apply(&mut f, &t);
+                    return (f, 3, restore::write(&t));
+                }
+            }
+            (f, 2, vec![])
         }
     }
-    (rec, 0)
 }
 
 /// 前の復元画像との差が量子化誤差の範囲に収まるブロックだけなら COPY。
@@ -1005,7 +1031,7 @@ impl<'a> Decoder<'a> {
             }
             let Pic { rec, un, .. } = pic;
             self.model = Some(s.m);
-            let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp).ok_or("unsupported filter")?;
+            let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp, &hd.taps).ok_or("unsupported filter")?;
             RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs: vec![], mdist: 0 }
         };
         let rf = Arc::new(rf);

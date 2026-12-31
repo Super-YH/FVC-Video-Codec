@@ -24,7 +24,7 @@ Speed / quality:
                        slower  veryslow                 more candidates, much slower
                        (still images default to slower; from slow upwards they
                        also use the learned loop filter)
-  --filter MODE        none | deblock | learned         override the preset's loop filter
+  --filter MODE        none | deblock | restore | learned  override the preset's loop filter
   --cqp N              chroma quantizer offset (default 4)
   --lambda X           rate-distortion multiplier (default 0.09 video, 0.11 still)
 
@@ -124,7 +124,8 @@ fn opts(a: &[String]) -> R<Opt> {
                     "none" => 0,
                     "learned" => 1,
                     "deblock" => 2,
-                    s => return Err(format!("unknown filter {s} (none, deblock, learned)").into()),
+                    "restore" => 3,
+                    s => return Err(format!("unknown filter {s} (none, deblock, restore, learned)").into()),
                 })
             }
             "--cqp" => o.cqp = Some(num(k, v()?)?),
@@ -179,7 +180,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         cqp_off: o.cqp.unwrap_or(d.cqp_off),
         effort,
         lambda: o.lambda.unwrap_or(if video { 0.09 } else { d.lambda }),
-        filter: o.filter.unwrap_or(if fast.is_some() { 2 } else { 1 }),
+        filter: o.filter.unwrap_or(if fast.is_none() { 1 } else if effort.fast { 2 } else { 3 }),
         keyint: o.keyint.unwrap_or(250),
         fast,
         denoise: !o.no_denoise,
@@ -192,7 +193,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
     (c, name)
 }
 
-const FILTERS: [&str; 3] = ["none", "learned", "deblock"];
+const FILTERS: [&str; 4] = ["none", "learned", "deblock", "restore"];
 
 fn describe(c: &Config, name: &str) {
     let e = &c.effort;

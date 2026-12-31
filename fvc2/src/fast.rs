@@ -1012,13 +1012,16 @@ fn edge_scalar(r: [&mut [i16; 1]; 6], lim: i32) {
 }
 
 /// フィルターの種類: 0 = なし, 1 = 学習済み, 2 = 軽いデブロック。
-pub fn apply_filter(kind: u8, f: Frame, un: &Units, qp: i32, cqp: i32) -> Option<Frame> {
+pub fn apply_filter(kind: u8, f: Frame, un: &Units, qp: i32, cqp: i32, taps: &crate::restore::Taps) -> Option<Frame> {
     match kind {
         0 => Some(f),
         1 => filter::apply(&f, un, qp),
-        2 => {
+        2 | 3 => {
             let mut f = f;
             deblock(&mut f, un, qp, cqp);
+            if kind == 3 {
+                crate::restore::apply(&mut f, taps);
+            }
             Some(f)
         }
         _ => None,
