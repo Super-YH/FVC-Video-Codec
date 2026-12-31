@@ -55,7 +55,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, gop: 1, qp_off: [0; 6] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, gop: 1, qp_off: [0; 6] }
     }
 }
 
@@ -280,7 +280,9 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         let (x1, y1) = ((x + 2 * s).min(w), (y + s).min(h));
         let mut pic = Pic::new(x1 - x0, y1 - y0, qp, cqp, t.refs.iter().map(|r| &r.r).collect(), false);
         (pic.ox, pic.oy) = (x0, y0);
+        (pic.un.ox, pic.un.oy) = (x0, y0);
         pic.fc.ktx = true;
+        pic.un.warp = true;
         let mut o = Frame::new(x1 - x0, y1 - y0);
         for pl in 0..3 {
             copy_rect(&t.org.p[pl], x0 >> (pl > 0) as usize, y0 >> (pl > 0) as usize, &mut o.p[pl]);
@@ -642,6 +644,7 @@ impl Encoder {
                 e.trace = record.then(Trace::default);
                 let (w, h) = (r.rec.f.p[0].w, r.rec.f.p[0].h);
                 let mut un = Units::new(w, h);
+                un.warp = r.fc.ktx;
                 let mut dq = 0;
                 for (n, t) in sbs(w, h, SB_VIDEO).zip(&mut r.trees) {
                     write_tree(&mut e, &mut un, &r.fc, &mut dq, &n, t);
@@ -1023,6 +1026,7 @@ impl<'a> Decoder<'a> {
             let (w, h) = (pad8(self.w), pad8(self.h));
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             pic.fc.ktx = hd.sb == SB_VIDEO;
+            pic.un.warp = pic.fc.ktx;
             let m = if intra { None } else { self.model.take() };
             let prior = if hd.sb == SB_VIDEO { Model::pretrained_video } else { Model::pretrained };
             let mut s = Dec::new(m.unwrap_or_else(prior), &b[hd.len..]);
@@ -1068,7 +1072,7 @@ pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
         (o, c.rec.f.resized(w, h), qp, c.stat)
     };
     let mut light = cfg.clone();
-    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0 };
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 };
     light.filter = 0;
     let (mut lo, mut hi) = (0, 127);
     while lo < hi {

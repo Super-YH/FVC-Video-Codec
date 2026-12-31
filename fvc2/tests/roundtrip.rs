@@ -40,7 +40,7 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0 }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 }][k];
     Config { qp, effort, ..Config::default() }
 }
 
@@ -76,8 +76,8 @@ fn realtime_path_matches_encoder() {
             let (k, rd) = if k > 2 { (2, k - 2) } else { (k, 0) };
             let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, keep: rd as u8 * 2, rdoq: k > 1, satd: k > 0 });
             let effort = match rd {
-                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0 },
-                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd },
+                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0 },
+                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd, warp: rd },
             };
             let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-5, 4, 7, 9, 10, 11], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);
@@ -143,4 +143,36 @@ fn corrupt_input_does_not_panic() {
         }
         let _ = decode(&b);
     }
+}
+
+/// 奥へ傾きながら回転・接近する平面。変形のある動きが選ばれても、復号結果は符号器と一致する。
+#[test]
+fn turning_plane_matches_encoder() {
+    use fvc2::fast::FastCfg;
+    let (w, h) = (200, 136);
+    let view = |t: usize| {
+        let a = t as f32 * 0.03;
+        let mut d = vec![];
+        for y in 0..h {
+            for x in 0..w {
+                let (px, py) = (x as f32 - 100.0, y as f32 - 68.0);
+                let z = 1.0 + (px * 0.0004 + py * 0.0002 - 0.01) * t as f32;
+                let (u, v) = ((px * a.cos() - py * a.sin()) / z, (px * a.sin() + py * a.cos()) / z);
+                let s = 128.0 + 50.0 * (u * 0.31).sin() * (v * 0.23).cos() + 40.0 * (u * 0.07 + v * 0.11).sin();
+                d.extend([s, 255.0 - s, s * 0.5 + 60.0].map(|v| v.clamp(0.0, 255.0) as u8));
+            }
+        }
+        rgb_to_frame(&Rgb { w, h, d })
+    };
+    let fr: Vec<Frame> = (0..10).map(view).collect();
+    let fast = Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.05, keep: 2, rdoq: true, satd: true });
+    let run = |warp| {
+        let effort = Effort { modes: 2, bt: 1, tx: 0, blend: 0, fast: false, bi: 1, quick: true, ktx: 2, warp };
+        let c = Config { qp: 48, effort, fast, rd: true, filter: 3, aq: 1.8, gop: 4, qp_off: [-5, 4, 7, 9, 10, 11], ..Config::default() };
+        let (d, r, _) = stream(&fr, c);
+        assert!(decode(&d).unwrap() == r, "warp {warp}");
+        d.len()
+    };
+    let (a, b) = (run(0), run(2));
+    assert!(b < a, "{b} >= {a}");
 }

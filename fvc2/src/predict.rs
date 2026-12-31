@@ -566,3 +566,73 @@ pub fn motion(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i3
         }
     })
 }
+
+/// 6 タップ、1/16 画素の補間係数 (和 64)。
+const LZ16: [[i32; 6]; 16] = [
+    [0, 0, 64, 0, 0, 0],
+    [1, -3, 63, 4, -1, 0],
+    [1, -5, 62, 8, -2, 0],
+    [2, -7, 60, 12, -3, 0],
+    [2, -9, 57, 18, -5, 1],
+    [2, -9, 53, 23, -6, 1],
+    [2, -9, 49, 28, -7, 1],
+    [2, -9, 44, 34, -8, 1],
+    [2, -10, 40, 40, -10, 2],
+    [1, -8, 34, 44, -9, 2],
+    [1, -7, 28, 49, -9, 2],
+    [1, -6, 23, 53, -9, 2],
+    [1, -5, 18, 57, -9, 2],
+    [0, -3, 12, 60, -7, 2],
+    [0, -2, 8, 62, -5, 1],
+    [0, -1, 4, 63, -3, 1],
+];
+
+simd! {
+/// 空間の平面が動いたときの画面上の変形 (1 次と 2 次の項) に従う予測。画素ごとに参照位置を求めて補間する。
+/// (x, y): 面の画素座標、(cx, cy): 変形の中心 (輝度の画素座標)。
+pub fn warp(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, cx: i32, cy: i32, mv: (i32, i32), p: &[i16; 6], chroma: bool, out: &mut Vec<i32>) {
+    out.clear();
+    out.resize(w * h, 0);
+    let c = chroma as u32;
+    let (sx, sy) = (r.w as i32 + 2 * r.m as i32 - 5, r.h as i32 + 2 * r.m as i32 - 5);
+    for (j, o) in out.chunks_exact_mut(w).enumerate() {
+        let py = (y + j) as i32;
+        // 中心からの距離の 2 倍 (輝度の画素単位)
+        let dy = (((2 * py + 1) << c) - 2 * cy).clamp(-512, 512);
+        for (i, o) in o.iter_mut().enumerate() {
+            let px = (x + i) as i32;
+            let dx = (((2 * px + 1) << c) - 2 * cx).clamp(-512, 512);
+            let (u, v) = flow(mv, p, dx, dy);
+            let u = (u + (2048 << c)) >> (12 + c);
+            let v = (v + (2048 << c)) >> (12 + c);
+            let ax = (px + (u >> 4) + r.m as i32).clamp(3, sx) as usize;
+            let ay = (py + (v >> 4) + r.m as i32).clamp(3, sy) as usize;
+            let (kx, ky) = (&LZ16[(u & 15) as usize], &LZ16[(v & 15) as usize]);
+            let mut a = [0i32; 8];
+            let q = &r.v[(ay - 2) * r.s + ax - 2..][..5 * r.s + 8];
+            for t in 0..6 {
+                let l: &[i16; 8] = q[t * r.s..t * r.s + 8].try_into().unwrap();
+                for b in 0..8 {
+                    a[b] += ky[t] * l[b] as i32;
+                }
+            }
+            let mut s = 2048;
+            for b in 0..6 {
+                s += a[b] * kx[b];
+            }
+            *o = (s >> 12).clamp(0, MAXV);
+        }
+    }
+}
+}
+
+/// 中心から (dx, dy) / 2 画素の位置の動き (1/65536 画素)。
+/// p: [∂u/∂x, ∂u/∂y, ∂v/∂x, ∂v/∂y (1/512), 奥行きの傾きによる遠近の項 (1/16384 画素^-1) 2 つ]
+#[inline(always)]
+pub fn flow(mv: (i32, i32), p: &[i16; 6], dx: i32, dy: i32) -> (i32, i32) {
+    let k = p[4] as i32 * dx + p[5] as i32 * dy;
+    (
+        (mv.0 << 14) + ((p[0] as i32 * dx + p[1] as i32 * dy) << 6) + k * dx,
+        (mv.1 << 14) + ((p[2] as i32 * dx + p[3] as i32 * dy) << 6) + k * dy,
+    )
+}

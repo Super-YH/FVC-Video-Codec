@@ -155,9 +155,9 @@ fn opts(a: &[String]) -> R<Opt> {
 
 fn config(o: &Opt, video: bool) -> (Config, String) {
     let name = o.preset.clone().unwrap_or(if video { "slow" } else { "slower" }.into());
-    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0 };
-    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0 };
-    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2 };
+    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 };
+    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0, warp: 0 };
+    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi, quick: true, ktx: 2, warp: fvc2::block::kn(4, bi.min(1) as f32 * modes as f32) as usize };
     let rdme = |subpel, quiet, keep| Some(FastCfg { subpel, small: true, ref2: true, round: 0.28, quiet, keep, rdoq: true, satd: true });
     let (effort, fast) = match name.as_str() {
         // 動画は波状並列の RD 決定。ultrafast だけは動きと変換を 1 度で決める経路

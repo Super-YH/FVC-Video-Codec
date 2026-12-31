@@ -25,9 +25,9 @@ pub struct Unit {
 
 impl Unit {
     /// 参照フレーム rf を使う動きがあれば返す。
-    fn motion(&self, rf: u8) -> Option<(i16, i16)> {
+    fn motion(&self, rf: u8) -> Option<&Src> {
         let n = if self.blend > 0 { 2 } else { 1 };
-        self.src[..n].iter().find(|s| s.mode == MODE_INTER && s.rf == rf).map(|s| s.mv)
+        self.src[..n].iter().find(|s| s.mode == MODE_INTER && s.rf == rf)
     }
 }
 
@@ -36,11 +36,31 @@ pub struct Units {
     pub w: usize,
     pub h: usize,
     pub v: Vec<Unit>,
+    /// 変形のある動きを使う (動画の RD 経路)
+    pub warp: bool,
+    /// 画像全体の中での左上の位置 (8 の倍数)。ブロックの並びの基準を全体に合わせる
+    pub ox: usize,
+    pub oy: usize,
 }
 
 impl Units {
     pub fn new(w: usize, h: usize) -> Self {
-        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)] }
+        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0 }
+    }
+    /// 画素 (x, y) を含むブロック u の中心 (この枠の座標)。
+    pub fn center(&self, u: &Unit, x: i32, y: i32) -> (i32, i32) {
+        let f = |v: i32, o: i32, l: u8| ((v + o) >> l << l) + (1 << l >> 1) - o;
+        (f(x, self.ox as i32, u.lw), f(y, self.oy as i32, u.lh))
+    }
+    /// (x, y) のブロックの情報。動きは、同じ平面が続くとみたときの n の中心での値に直す。
+    pub fn near(&self, x: i32, y: i32, n: &Node) -> Option<Unit> {
+        let mut u = *self.get(x, y)?;
+        if self.warp && u.src.iter().any(|s| s.warped()) {
+            let c = self.center(&u, x, y);
+            let (dx, dy) = ((n.x + n.w() / 2) as i32 - c.0, (n.y + n.h() / 2) as i32 - c.1);
+            u.src = u.src.map(|s| s.at(dx, dy));
+        }
+        Some(u)
     }
     /// 画素座標の情報。画面の外と未復号は None。
     #[inline]
@@ -157,6 +177,75 @@ pub struct Src {
     pub mode: u8,
     pub rf: u8,
     pub mv: (i16, i16),
+    /// 3 次元の平面の回転・前後移動・傾きによる変形 (`predict::flow`)。すべて 0 なら平行移動。
+    /// `mv` はブロックの中心での動き。
+    pub wp: [i16; 6],
+}
+
+/// 変形の係数の範囲。
+pub const WP_LIN: i32 = 255;
+pub const WP_PER: i32 = 127;
+
+impl Src {
+    pub fn warped(&self) -> bool {
+        self.wp != [0; 6]
+    }
+
+    /// 同じ平面の、中心が (dx, dy) 画素だけ離れたブロックでの動き。
+    pub fn at(&self, dx: i32, dy: i32) -> Src {
+        if self.mode != MODE_INTER || !self.warped() {
+            return *self;
+        }
+        let (dx, dy) = (dx.clamp(-128, 128), dy.clamp(-128, 128));
+        let (u, v) = crate::predict::flow((self.mv.0 as i32, self.mv.1 as i32), &self.wp, 2 * dx, 2 * dy);
+        let w = |v: i32| ((v + 8192) >> 14).clamp(-16384, 16383) as i16;
+        let (p, q) = (self.wp[4] as i32, self.wp[5] as i32);
+        let l = |a: i16, d: i32| (a as i32 + ((d + 16) >> 5)).clamp(-WP_LIN, WP_LIN) as i16;
+        let a = &self.wp;
+        Src { mv: (w(u), w(v)), wp: [l(a[0], 2 * p * dx + q * dy), l(a[1], q * dx), l(a[2], p * dy), l(a[3], p * dx + 2 * q * dy), a[4], a[5]], ..*self }
+    }
+}
+
+/// 動きと変形の予測に使う左と上のブロック。`second`: 2 つ目の参照元。
+fn sides(un: &Units, n: &Node, second: bool) -> (Option<Unit>, Option<Unit>) {
+    let (x, y) = (n.x as i32, n.y as i32);
+    let (l, a) = (un.near(x - 1, y, n), un.near(x, y - 1, n));
+    if second {
+        return (l, a);
+    }
+    (un.near(x - 1, y + n.h() as i32 - 1, n).or(l), un.near(x + n.w() as i32 - 1, y - 1, n).or(a))
+}
+
+fn base_of(l: Option<&Unit>, a: Option<&Unit>, rf: u8) -> [i16; 6] {
+    [l, a].into_iter().flatten().filter_map(|u| u.motion(rf)).find(|s| s.warped()).map_or([0; 6], |s| s.wp)
+}
+
+/// 変形の係数の予測値。送るのはこれとの差。
+pub fn warp_base(un: &Units, n: &Node, second: bool, rf: u8) -> [i16; 6] {
+    let (l, a) = sides(un, n, second);
+    base_of(l.as_ref(), a.as_ref(), rf)
+}
+
+/// 送れる値のうち最も近いもの。`v`: 係数 (送る単位の実数)
+pub fn warp_snap(n: &Node, base: &[i16; 6], v: [f32; 6]) -> [i16; 6] {
+    let (a, b) = warp_shift(n);
+    std::array::from_fn(|i| {
+        let (sh, lim) = if i < 4 { (a, WP_LIN) } else { (b, WP_PER) };
+        let p = base[i] as i32;
+        let d = ((v[i] - p as f32) / (1 << sh) as f32).round() as i32;
+        (p + (d.clamp(-((lim + p) >> sh), (lim - p) >> sh) << sh)) as i16
+    })
+}
+
+/// 変形を新しく送れるブロックか。
+pub fn warp_ok(n: &Node) -> bool {
+    n.lw >= 4 && n.lh >= 4
+}
+
+/// 変形の係数を送る刻み (左シフト量): (1 次, 遠近)。ブロックの端で約 1/8 画素になる。
+pub fn warp_shift(n: &Node) -> (u32, u32) {
+    let l = n.lw.max(n.lh).min(6) as u32;
+    (7 - l, 13 - 2 * l)
 }
 
 /// 2 つの参照元の重み (1 つ目の分、/8)。0 番は 1 つ目だけを使う。
@@ -185,10 +274,9 @@ fn tree<S: Bits, const N: usize>(s: &mut S, cls: Cls, bits: u32, v: u32, ctx: im
 
 /// 予測全体 (参照元 1 つか 2 つと重み)。
 pub fn code_pred<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src: [Src; 2], blend: u8) -> ([Src; 2], u8) {
-    let (x, y) = (n.x as i32, n.y as i32);
     let mode = src[0].mode;
-    let l = un.get(x - 1, y + n.h() as i32 - 1).or(un.get(x - 1, y));
-    let a = un.get(x + n.w() as i32 - 1, y - 1).or(un.get(x, y - 1));
+    let (l, a) = sides(un, n, false);
+    let (l, a) = (l.as_ref(), a.as_ref());
     let ml = l.map_or(63, |u| u.mode as u32);
     let ma = a.map_or(63, |u| u.mode as u32);
     let sz = (n.lw + n.lh - 6) as u32; // 0..10
@@ -211,7 +299,7 @@ pub fn code_pred<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src: [Sr
                     }
                 }
             }
-            let s0 = code_motion(s, l, a, nref, src[0], None);
+            let s0 = code_motion(s, un, n, l, a, nref, src[0], None);
             let (s1, b) = code_blend(s, un, n, nref, s0, src[1], blend);
             return ([s0, s1], b);
         }
@@ -251,9 +339,9 @@ fn code_blend<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src0: Src, 
     let b1 = s.bit(Cls::Blend, &[128 + m0, 128 + kind(m0), 300], 2, (blend == 1) as u32);
     let bl = if b1 != 0 { 1 } else { 2 + s.bit(Cls::Blend, &[192 + m0, 160 + kind(m0), 301], 3, (blend == 3) as u32) as u8 };
     if nref > 0 && s.bit(Cls::Mode2, &[512 + kind(m0), 512 + sq], 4, (src1.mode == MODE_INTER) as u32) != 0 {
-        let (x, y) = (n.x as i32, n.y as i32);
+        let (l, a) = sides(un, n, true);
         let first = (src0.mode == MODE_INTER).then_some(src0);
-        return (code_motion(s, un.get(x - 1, y), un.get(x, y - 1), nref, src1, first), bl);
+        return (code_motion(s, un, n, l.as_ref(), a.as_ref(), nref, src1, first), bl);
     }
     let sz = (n.lw + n.lh - 6) as u32;
     let k = tree(s, Cls::Mode2, 2, (src1.mode as u32).min(3), |t| [t | m0 << 2, t | sz << 2 | kind(m0) << 6], |i| i);
@@ -265,7 +353,8 @@ fn code_blend<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src0: Src, 
 }
 
 /// 参照フレームと動き。`first`: 2 つ目を送るときの 1 つ目 (参照の違う方が普通)。
-fn code_motion<S: Bits>(s: &mut S, l: Option<&Unit>, a: Option<&Unit>, nref: usize, src: Src, first: Option<Src>) -> Src {
+#[allow(clippy::too_many_arguments)]
+fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Option<&Unit>, nref: usize, src: Src, first: Option<Src>) -> Src {
     let mut o = Src { mode: MODE_INTER, ..src };
     if nref > 1 {
         let c = match first {
@@ -279,14 +368,62 @@ fn code_motion<S: Bits>(s: &mut S, l: Option<&Unit>, a: Option<&Unit>, nref: usi
     } else {
         o.rf = 0;
     }
-    let f = |u: Option<&Unit>| u.and_then(|u| u.motion(o.rf));
+    let rf = o.rf;
+    let f = |u: Option<&Unit>| u.and_then(|u| u.motion(rf).map(|s| s.mv));
     let mut pl = f(l);
     if let (Some(f), None) = (first, pl) {
         // 同じ参照なら 1 つ目の動き、違う参照なら反対向きを予測値にする
         pl = Some(if f.rf == o.rf { f.mv } else { (f.mv.0.saturating_neg(), f.mv.1.saturating_neg()) });
     }
     code_mv(s, pl, f(a), &mut o.mv);
+    if un.warp && warp_ok(n) {
+        let w = |u: Option<&Unit>| u.is_some_and(|u| u.src.iter().any(|s| s.warped())) as u32;
+        code_warp(s, n, w(l) + w(a), first.map_or(0, |f| 1 + f.warped() as u32), &base_of(l, a, o.rf), &mut o.wp);
+    } else {
+        o.wp = [0; 6];
+    }
     o
+}
+
+/// 変形の係数。遠近の項は有無を 1 ビットで送る。
+fn code_warp<S: Bits>(s: &mut S, n: &Node, near: u32, first: u32, base: &[i16; 6], wp: &mut [i16; 6]) {
+    let c = near + 3 * first;
+    let has = (*base != [0; 6]) as u32;
+    let sz = (n.lw + n.lh - 8) as u32;
+    if s.bit(Cls::Inter, &[512 + c, 512 + sz, 512 + c + 16 * sz], 7, (*wp != [0; 6]) as u32) == 0 {
+        *wp = [0; 6];
+        return;
+    }
+    let per = s.bit(Cls::Inter, &[640 + c, 640 + sz, 640], 8, (wp[4..] != base[4..]) as u32) != 0;
+    let (a, b) = warp_shift(n);
+    let dec = s.is_dec();
+    for i in 0..6 {
+        let (sh, lim) = if i < 4 { (a, WP_LIN) } else { (b, WP_PER) };
+        if i >= 4 && !per {
+            wp[i] = base[i];
+            continue;
+        }
+        let p = base[i] as i32;
+        let v = if dec { 0 } else { (wp[i] as i32 - p) >> sh };
+        let m = v.unsigned_abs() + 1;
+        // 回転と拡大では ∂v/∂y = ∂u/∂x、∂v/∂x = -∂u/∂y になるので、先に送った値を文脈にする
+        let q = match i { 2 => wp[1] - base[1], 3 => wp[0] - base[0], _ => 0 } as i32;
+        let g = (q >> sh).unsigned_abs().min(3);
+        let k = 1536 + i as u32 * 32 + 192 * has;
+        let mut len = 0;
+        while len < 8 && s.bit(Cls::Mvd, &[k + len, 3072 + len + 16 * g + 64 * (i >= 4) as u32], 21 + len.min(3), (m >> (len + 1) != 0) as u32) != 0 {
+            len += 1;
+        }
+        let mut r = 1u32;
+        for j in (0..len).rev() {
+            r = r << 1 | s.bit(Cls::Mvd, &[k + 12 + j, 3200 + j], 25, (m >> j) & 1);
+        }
+        let mut v2 = r as i32 - 1;
+        if v2 != 0 && s.bit(Cls::Mvd, &[k + 24 + (q > 0) as u32 + 2 * (q < 0) as u32, 3216 + i as u32], 26, (v < 0) as u32) != 0 {
+            v2 = -v2;
+        }
+        wp[i] = (p + (v2 << sh)).clamp(-lim, lim) as i16;
+    }
 }
 
 fn code_mv<S: Bits>(s: &mut S, pl: Option<(i16, i16)>, pa: Option<(i16, i16)>, mv: &mut (i16, i16)) {
@@ -420,8 +557,8 @@ pub fn lap_sides(un: &Units, n: &Node, src: &[Src; 2], blend: u8) -> (bool, bool
         return (false, false);
     }
     let (x, y) = (n.x as i32, n.y as i32);
-    let dif = |u: Option<&Unit>| u.is_some_and(|u| u.mode == MODE_INTER && (u.blend != blend || u.src[0] != src[0] || blend > 0 && u.src[1] != src[1]));
-    ((0..n.w() as i32).step_by(8).any(|i| dif(un.get(x + i, y - 1))), (0..n.h() as i32).step_by(8).any(|i| dif(un.get(x - 1, y + i))))
+    let dif = |u: Option<Unit>| u.is_some_and(|u| u.mode == MODE_INTER && (u.blend != blend || u.src[0] != src[0] || blend > 0 && u.src[1] != src[1]));
+    ((0..n.w() as i32).step_by(8).any(|i| dif(un.near(x + i, y - 1, n))), (0..n.h() as i32).step_by(8).any(|i| dif(un.near(x - 1, y + i, n))))
 }
 
 pub fn code_lap<S: Bits>(s: &mut S, un: &Units, n: &Node, src: &[Src; 2], blend: u8, v: u8) -> u8 {

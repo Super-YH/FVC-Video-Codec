@@ -1,7 +1,7 @@
 //! 動画用の高速な符号化経路。
 //! 動きは「粗い画像での推定 → 整数画素の降下 → 放物線の頂点 (閉形式)」で求め、
 //! インターブロックの予測・変換・復元は 64 画素の行ごとに並列に行う。
-use crate::block::{mix, Tree};
+use crate::block::{kn, mix, Tree};
 use crate::codec::RefFrame;
 use crate::filter;
 use crate::frame::{Frame, Plane, MAXV};
@@ -335,7 +335,7 @@ impl Ctx<'_> {
             thread_local!(static B: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(vec![]) });
             b.0 = B.with_borrow_mut(|t| self.dist(n, rf, b.1, t)) + ls * mvd_bits(b.1, pred);
         }
-        Plan { src: Src { mode: MODE_INTER, rf, mv: (b.1 .0 as i16, b.1 .1 as i16) }, j: b.0 }
+        Plan { src: Src { mode: MODE_INTER, rf, mv: (b.1 .0 as i16, b.1 .1 as i16), ..Src::default() }, j: b.0 }
     }
 
     /// 時間方向と粗い推定からの出発点。
@@ -347,6 +347,107 @@ impl Ctx<'_> {
     }
 
     /// 1 つ目の予測 a を固定し、(a + b) / 2 が原画に合うように b を取り直す。
+    /// ブロックを空間の平面の一部とみて、動きと変形を最小二乗で推定する (ガウス・ニュートン法)。
+    /// 線画 (原画の輪郭線) に近い画素を重く見て、隠れた部分などの大きな外れは軽く見る。
+    /// `other`: 平均するもう一方の参照元。
+    pub fn fit_warp(&self, n: &Node, src: Src, other: Option<Src>, base: &[i16; 6]) -> Option<Src> {
+        let o = &self.org.p[0];
+        let (w, h) = (n.w(), n.h());
+        let (cx, cy) = ((n.x + w / 2) as i32, (n.y + h / 2) as i32);
+        let pred = |s: &Src, out: &mut Vec<i32>| {
+            let mv = (s.mv.0 as i32, s.mv.1 as i32);
+            let r = &self.refs[s.rf as usize].r.p[0];
+            if s.warped() {
+                predict::warp(r, n.x, n.y, w, h, cx, cy, mv, &s.wp, false, out)
+            } else {
+                predict::motion(r, n.x, n.y, w, h, mv, false, out)
+            }
+        };
+        let mut p = vec![];
+        let mut t = vec![0i16; w * h];
+        if let Some(b) = other {
+            pred(&b, &mut p);
+            predict::twice_minus(&o.v[n.y * o.w + n.x..], o.w, &p, w, &mut t);
+        } else {
+            for (t, r) in t.chunks_exact_mut(w).zip(o.v[n.y * o.w + n.x..].chunks(o.w)) {
+                t.copy_from_slice(&r[..w]);
+            }
+        }
+        // 線画: 原画の輪郭の強さ
+        let line: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (n.x + i % w, n.y + i / w);
+                let at = |x: usize, y: usize| o.v[y.min(o.h - 1) * o.w + x.min(o.w - 1)] as i32;
+                let g = ((at(x + 1, y) - at(x.saturating_sub(1), y)).abs() + (at(x, y + 1) - at(x, y.saturating_sub(1))).abs()) as f32;
+                0.25 + g / (g + 48.0)
+            })
+            .collect();
+        let sad = |p: &[i32]| -> f32 { p.iter().zip(&t).zip(&line).map(|((p, t), l)| (p - *t as i32).abs() as f32 * l).sum() };
+        let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+        let hs = hw.max(hh);
+        let mut cur = src;
+        pred(&cur, &mut p);
+        let mut e = sad(&p);
+        let e0 = e;
+        let mut best = None;
+        // 1 次の変形から始め、落ち着いたら遠近の項を加える
+        let mut np = 6;
+        for _ in 0..kn(2, 8.0) as usize {
+            let sigma = 2.0 * e / (w * h) as f32 + 4.0;
+            let mut a = [[0f32; 8]; 8];
+            let mut b = [0f32; 8];
+            for y in 0..h {
+                let r = &p[y * w..][..w];
+                let (up, dn) = (&p[y.saturating_sub(1) * w..][..w], &p[(y + 1).min(h - 1) * w..][..w]);
+                let gy_k = if y == 0 || y + 1 == h { 1.0 } else { 0.5 };
+                let fy = (y as f32 + 0.5 - hh) / hs;
+                for x in 0..w {
+                    let gx = if x == 0 { (r[1] - r[0]) as f32 } else if x + 1 == w { (r[x] - r[x - 1]) as f32 } else { (r[x + 1] - r[x - 1]) as f32 * 0.5 };
+                    let gy = (dn[x] - up[x]) as f32 * gy_k;
+                    let d = (t[y * w + x] as i32 - r[x]) as f32;
+                    let k = line[y * w + x] / (1.0 + (d / sigma) * (d / sigma));
+                    let fx = (x as f32 + 0.5 - hw) / hs;
+                    let q = gx * fx + gy * fy;
+                    let j = [gx, gx * fx, gx * fy, gy, gy * fx, gy * fy, q * fx, q * fy];
+                    for (u, a) in a.iter_mut().enumerate() {
+                        let s = j[u] * k;
+                        for (a, j) in a.iter_mut().zip(&j) {
+                            *a += s * j;
+                        }
+                        b[u] += s * d;
+                    }
+                }
+            }
+            let Some(d) = solve_small(&mut a, &mut b, np) else { break };
+            // 画素の動き -> 送る単位
+            let c = cur.wp.map(|v| v as f32);
+            let (l, q) = (512.0 / hs, 16384.0 / (hs * hs));
+            let wp = warp_snap(n, base, [c[0] + d[1] * l, c[1] + d[2] * l, c[2] + d[4] * l, c[3] + d[5] * l, c[4] + d[6] * q, c[5] + d[7] * q]);
+            let mv = |v: i16, d: f32| (v as f32 + (d * 4.0).clamp(-32.0, 32.0)).round().clamp(-4096.0, 4092.0) as i16;
+            let next = Src { mv: (mv(cur.mv.0, d[0]), mv(cur.mv.1, d[3])), wp, ..cur };
+            let same = next == cur;
+            if !same {
+                cur = next;
+                pred(&cur, &mut p);
+                let k = sad(&p);
+                if k < e {
+                    e = k;
+                    best = Some(cur);
+                    continue;
+                }
+            }
+            if np == 8 || w.max(h) < kn(3, 16.0) as usize || best.is_none() {
+                break;
+            }
+            np = 8;
+            if !same {
+                cur = best.unwrap();
+                pred(&cur, &mut p);
+            }
+        }
+        best.filter(|b| b.warped() && e < e0 * 0.97)
+    }
+
     pub fn refine_bi(&self, n: &Node, a: Src, b: Src) -> Src {
         let o = &self.org.p[0];
         let (w, h) = (n.w(), n.h());
@@ -474,7 +575,7 @@ impl Ctx<'_> {
                 }
                 if ok {
                     st.pred = l;
-                    let p = Plan { src: Src { mode: MODE_INTER, rf: 0, mv: (m.0 as i16, m.1 as i16) }, j: s + self.ls * mvd_bits(m, l) + hdr };
+                    let p = Plan { src: Src { mode: MODE_INTER, rf: 0, mv: (m.0 as i16, m.1 as i16), ..Src::default() }, j: s + self.ls * mvd_bits(m, l) + hdr };
                     st.set(n, p.src);
                     return Some((p.j, PNode::Leaf(p)));
                 }
@@ -1329,4 +1430,34 @@ pub fn half_size(p: &Plane) -> Plane {
         }
     }
     o
+}
+
+/// 8 変数までの正定値の連立方程式 (コレスキー分解)。先頭 n 個だけを解き、残りは 0。
+fn solve_small(a: &mut [[f32; 8]; 8], b: &mut [f32; 8], n: usize) -> Option<[f32; 8]> {
+    let tr = (0..n).map(|i| a[i][i]).sum::<f32>() / n as f32;
+    if tr <= 1.0 {
+        return None;
+    }
+    for i in 0..n {
+        a[i][i] += tr * 1e-3 + 1.0;
+        for j in 0..=i {
+            let s = a[i][j] - (0..j).map(|k| a[i][k] * a[j][k]).sum::<f32>();
+            if i == j {
+                if s <= 0.0 {
+                    return None;
+                }
+                a[i][i] = s.sqrt();
+            } else {
+                a[i][j] = s / a[j][j];
+            }
+        }
+    }
+    let mut x = [0f32; 8];
+    for i in 0..n {
+        x[i] = (b[i] - (0..i).map(|k| a[i][k] * x[k]).sum::<f32>()) / a[i][i];
+    }
+    for i in (0..n).rev() {
+        x[i] = (x[i] - (i + 1..n).map(|k| a[k][i] * x[k]).sum::<f32>()) / a[i][i];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }

@@ -79,6 +79,11 @@ impl<'a> Pic<'a> {
         let (w, h) = (n.w() >> c, n.h() >> c);
         if s.mode == MODE_INTER {
             let r = self.refr[s.rf as usize];
+            if s.warped() {
+                let (cx, cy) = (n.x + self.ox + n.w() / 2, n.y + self.oy + n.h() / 2);
+                predict::warp(&r.p[pl], (n.x + self.ox) >> c, (n.y + self.oy) >> c, w, h, cx as i32, cy as i32, (s.mv.0 as i32, s.mv.1 as i32), &s.wp, pl > 0, out);
+                return;
+            }
             predict::motion(&r.p[pl], (n.x + self.ox) >> c, (n.y + self.oy) >> c, w, h, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out);
         } else {
             match bd {
@@ -109,24 +114,25 @@ impl<'a> Pic<'a> {
         for left in [false, true] {
             let (len, dep) = if left { (n.h() / 8, n.w()) } else { (n.w() / 8, n.h()) };
             let ov = (dep / 2).min(16) >> c;
+            // 動きと、変形があるときはその中心
             let get = |i: usize| {
                 let (x, y) = if left { (n.x as i32 - 1, (n.y + 8 * i) as i32) } else { ((n.x + 8 * i) as i32, n.y as i32 - 1) };
-                self.un.get(x, y).filter(|u| u.mode == MODE_INTER)
+                self.un.get(x, y).filter(|u| u.mode == MODE_INTER).map(|u| (u, if u.src.iter().any(|s| s.warped()) { self.un.center(u, x, y) } else { (0, 0) }))
             };
             let mut i = 0;
             while i < len {
-                let Some(u) = get(i) else {
+                let Some((u, ce)) = get(i) else {
                     i += 1;
                     continue;
                 };
                 // 同じ動きの続く範囲をまとめる
                 let mut j = i + 1;
-                while j < len && get(j).is_some_and(|v| v.src == u.src && v.blend == u.blend) {
+                while j < len && get(j).is_some_and(|(v, c)| c == ce && v.src == u.src && v.blend == u.blend) {
                     j += 1;
                 }
                 let (o, l) = (8 * i >> c, 8 * (j - i) >> c);
                 let (ox, oy, sw, sh) = if left { (0, o, ov, l) } else { (o, 0, l, ov) };
-                self.strip(pl, ((n.x >> c) + ox, (n.y >> c) + oy, sw, sh), u, &mut t);
+                self.strip(pl, ((n.x >> c) + ox, (n.y >> c) + oy, sw, sh), u, ce, &mut t);
                 for y in 0..sh {
                     for x in 0..sw {
                         let d = if left { x } else { y } as i32;
@@ -143,9 +149,13 @@ impl<'a> Pic<'a> {
     }
 
     /// 隣のブロックの動きによる、任意の長方形の予測。
-    fn strip(&self, pl: usize, r: (usize, usize, usize, usize), u: &Unit, out: &mut Vec<i32>) {
+    fn strip(&self, pl: usize, r: (usize, usize, usize, usize), u: &Unit, ce: (i32, i32), out: &mut Vec<i32>) {
         let c = (pl > 0) as usize;
-        let m = |s: Src, out: &mut Vec<i32>| predict::motion(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out);
+        let m = |s: Src, out: &mut Vec<i32>| if s.warped() {
+            predict::warp(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, ce.0 + self.ox as i32, ce.1 + self.oy as i32, (s.mv.0 as i32, s.mv.1 as i32), &s.wp, pl > 0, out)
+        } else {
+            predict::motion(&self.refr[s.rf as usize].p[pl], r.0 + (self.ox >> c), r.1 + (self.oy >> c), r.2, r.3, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out)
+        };
         m(u.src[0], out);
         if u.blend > 0 && u.src[1].mode == MODE_INTER {
             let mut b = vec![];
@@ -221,6 +231,8 @@ pub struct Effort {
     pub quick: bool,
     /// 学習した基底のうち、実際に量子化して比べる数 (動画)
     pub ktx: usize,
+    /// 空間の平面としての変形を推定する候補の数 (動画)
+    pub warp: usize,
 }
 
 pub struct Search<'a, 'b> {
@@ -373,7 +385,7 @@ impl Search<'_, '_> {
                     s += (o.at(n.x + i, n.y + j) - buf[j * n.w() + i]).unsigned_abs() as i64;
                 }
             }
-            s as f32 + l * self.src_bits(n, Src { mode: MODE_INTER, rf, mv: c })
+            s as f32 + l * self.src_bits(n, Src { mode: MODE_INTER, rf, mv: c, ..Src::default() })
         };
         let mut cand = vec![(0, 0)];
         for (a, b) in [(x - 1, y), (x, y - 1), (x - 1, y + n.h() as i32 - 1), (x + n.w() as i32 - 1, y - 1), (x + n.w() as i32, y - 1), (x - 1, y - 1)] {
@@ -470,7 +482,7 @@ impl Search<'_, '_> {
         }
         let mut cand: Vec<Cand> = vec![];
         let sl = lam.sqrt() * 0.9;
-        let mut srcs: Vec<Src> = (0..self.pic.refr.len() as u8).map(|rf| Src { mode: MODE_INTER, rf, mv: self.motion_search(n, rf) }).collect();
+        let mut srcs: Vec<Src> = (0..self.pic.refr.len() as u8).map(|rf| Src { mode: MODE_INTER, rf, mv: self.motion_search(n, rf), ..Src::default() }).collect();
         srcs.extend((0..if bd.any { NMODE as u8 } else { 1 }).map(|mode| Src { mode, ..Src::default() }));
         let mut res = vec![];
         let mut add = |src: Src, cand: &mut Vec<Cand>| {
@@ -746,7 +758,7 @@ impl Search<'_, '_> {
         let nref = self.pic.fc.nref;
         let mut start: [Vec<(i32, i32)>; 2] = [vec![], vec![]];
         for (i, (a, b)) in [(x - 1, y + h as i32 - 1), (x + w as i32 - 1, y - 1), (x + w as i32, y - 1), (x - 1, y - 1)].into_iter().enumerate() {
-            let Some(u) = self.pic.un.get(a, b).copied().filter(|u| u.mode == MODE_INTER) else { continue };
+            let Some(u) = self.pic.un.near(a, b, n).filter(|u| u.mode == MODE_INTER) else { continue };
             for s in u.src[..1 + (u.blend > 0) as usize].iter().filter(|s| s.mode == MODE_INTER) {
                 start[s.rf as usize].push((s.mv.0 as i32, s.mv.1 as i32));
             }
@@ -829,6 +841,28 @@ impl Search<'_, '_> {
             }
         }
         cand.sort_by(|a, b| a.j.total_cmp(&b.j));
+        // 誤差の残るブロックは、上位の動きから空間の平面としての変形を推定する
+        if warp_ok(n) && cand[0].j > (w * h) as f32 * me.quiet * kn(0, 0.5) {
+            let top: Vec<([Src; 2], u8)> = cand.iter().filter(|c| c.src[0].mode == MODE_INTER && c.blend < 2 && (c.blend == 0 || c.src[1].mode == MODE_INTER)).take(self.ef.warp).map(|c| (c.src, c.blend)).collect();
+            for (src, blend) in top {
+                // 継承した変形も、送れる値に直してから始める
+                let base = [warp_base(&self.pic.un, n, false, src[0].rf), warp_base(&self.pic.un, n, true, src[1].rf)];
+                let mut s = src;
+                for (s, b) in s.iter_mut().zip(&base) {
+                    if s.warped() {
+                        s.wp = warp_snap(n, b, s.wp.map(|v| v as f32));
+                    }
+                }
+                for k in 0..1 + blend as usize {
+                    let other = (blend > 0).then_some(s[1 - k]);
+                    if let Some(f) = me.fit_warp(&abs, s[k], other, &base[k]) {
+                        s[k] = f;
+                        add(self, s, blend, &mut res, &mut cand);
+                    }
+                }
+            }
+            cand.sort_by(|a, b| a.j.total_cmp(&b.j));
+        }
         // 上位の動きで、隣の動きを縁で混ぜた形も調べる
         for i in 0..cand.len().min(self.ef.modes) {
             let (src, blend) = (cand[i].src, cand[i].blend);
@@ -973,11 +1007,12 @@ impl Search<'_, '_> {
         let mut simple = false;
         // 動きだけの速い見積もりがこのブロック全体をより細かく分けたなら、葉としては評価しない
         let mut dive = !self.guide.is_empty() && !forced && n.lw > 3 && n.lh > 3;
+        let far = self.ef.warp > 0 && kn(1, 1.0) > 0.0;
         let mut same = !self.guide.is_empty() && !forced;
         if same {
             for y in (0..n.h()).step_by(8) {
                 for x in (0..n.w()).step_by(8) {
-                    dive &= (self.guide_at(n.x + x, n.y + y).0 as usize) < n.lw.min(n.lh);
+                    dive &= (self.guide_at(n.x + x, n.y + y).0 as usize) + ((far && n.lw.min(n.lh) > 3 && n.lw < 6) as usize) < n.lw.min(n.lh);
                     same &= self.guide_at(n.x + x, n.y + y).0 as usize >= n.lw.min(n.lh);
                 }
             }
@@ -1086,4 +1121,10 @@ impl Search<'_, '_> {
         }
         best
     }
+}
+
+pub fn kn(i: usize, d: f32) -> f32 {
+    use std::sync::OnceLock;
+    static K: OnceLock<Vec<f32>> = OnceLock::new();
+    K.get_or_init(|| std::env::var("KN").unwrap_or_default().split(',').map(|v| v.parse().unwrap_or(f32::NAN)).collect()).get(i).copied().filter(|v| !v.is_nan()).unwrap_or(d)
 }
