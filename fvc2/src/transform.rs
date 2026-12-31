@@ -39,6 +39,83 @@ fn mat(n: usize) -> &'static Mat {
     &v[n.trailing_zeros() as usize - 2]
 }
 
+/// 動画の残差から学習した直交基底。局在した輪郭や、ブロックの端に偏った残差を少ない係数で表す。
+/// 大きさ 8, 16, 32。`flip`: 左右 (上下) を反転したもの。
+fn learned(n: usize, flip: bool) -> &'static Mat {
+    static T: OnceLock<Vec<Mat>> = OnceLock::new();
+    let v = T.get_or_init(|| {
+        let mut b = include_bytes!("basis.bin").chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32);
+        let mut o = vec![];
+        for n in [8usize, 16, 32] {
+            let i: Vec<i32> = b.by_ref().take(n * n).collect();
+            let r: Vec<i32> = i.chunks_exact(n).flat_map(|r| r.iter().rev().copied()).collect();
+            for i in [i, r] {
+                o.push(Mat { f: i.iter().map(|&v| v as f32 / 16384.0).collect(), i });
+            }
+        }
+        o
+    });
+    &v[(n.trailing_zeros() as usize - 3) * 2 + flip as usize]
+}
+
+/// 学習した基底の番号の始まり。`LEARNED + 3 * 縦 + 横` (0: DCT, 1: 学習, 2: 学習の反転)
+pub const LEARNED: usize = 8;
+
+/// 1 方向の基底。`k`: 0 = DCT-II, 1 = 学習, 2 = 学習の反転
+fn axis(n: usize, k: usize) -> &'static Mat {
+    if k == 0 { mat(n) } else { learned(n, k == 2) }
+}
+
+/// 学習した基底が使える大きさか。
+pub fn learned_ok(w: usize, h: usize) -> bool {
+    (8..=32).contains(&w) && (8..=32).contains(&h)
+}
+
+/// 縦横 3 種類ずつ、9 通りの順変換 (0 番は DCT-II)。
+pub fn forward_all(w: usize, h: usize, res: &[i32], out: &mut [Vec<f32>; 9]) {
+    let src: Vec<f32> = res.iter().map(|&v| v as f32).collect();
+    let mut t = vec![];
+    for a in 0..3 {
+        columns(w, h, &src, &axis(h, a).f, &mut t);
+        for b in 0..3 {
+            rows(w, &t, &axis(w, b).f, &mut out[a * 3 + b]);
+        }
+    }
+}
+
+crate::predict::simd! {
+/// 縦方向の行列積
+pub fn columns(w: usize, h: usize, src: &[f32], m: &[f32], out: &mut Vec<f32>) {
+    out.clear();
+    out.resize(w * h, 0.0);
+    for (o, m) in out.chunks_exact_mut(w).zip(m.chunks_exact(h)) {
+        for (r, c) in src.chunks_exact(w).zip(m) {
+            for (a, b) in o.iter_mut().zip(r) {
+                *a += c * b;
+            }
+        }
+    }
+}
+}
+
+crate::predict::simd! {
+/// 横方向の行列積
+pub fn rows(w: usize, src: &[f32], m: &[f32], out: &mut Vec<f32>) {
+    out.clear();
+    for r in src.chunks_exact(w) {
+        for m in m.chunks_exact(w) {
+            let mut acc = [0f32; 8];
+            for (a, b) in r.chunks_exact(8).zip(m.chunks_exact(8)) {
+                for i in 0..8 {
+                    acc[i] += a[i] * b[i];
+                }
+            }
+            out.push(acc.iter().sum());
+        }
+    }
+}
+}
+
 /// 走査: (x, y) の画素を、方向に沿った線の番号と線上の位置へ移す (巡回ずらしなので置換)。
 #[inline]
 fn shear(dir: usize, w: usize, h: usize, x: usize, y: usize) -> usize {
@@ -122,12 +199,14 @@ pub fn forward2(w: usize, h: usize, src: &[f32], mw: &[f32], mh: &[f32], out: &m
 
 /// 逆変換 (整数)。`c` は kw*kh の係数 (小数 `CQ` ビット)、結果は残差 w*h。
 pub fn inverse(dir: usize, w: usize, h: usize, c: &[i32], out: &mut Vec<i32>) {
+    let (mw, mh) = if dir >= LEARNED { (axis(w, (dir - LEARNED) % 3), axis(h, (dir - LEARNED) / 3)) } else { (mat(w), mat(h)) };
+    let dir = if dir >= LEARNED { 0 } else { dir };
     let sum: u64 = c.iter().map(|v| v.unsigned_abs() as u64).sum();
     // 小さい値だけなら 32 ビットで桁あふれしない。どちらの経路でも結果は同じ
     if sum < 1 << 15 {
-        inverse32(w, h, c, &mat(w).i, &mat(h).i, out);
+        inverse32(w, h, c, &mw.i, &mh.i, out);
     } else {
-        inverse64(w, h, c, &mat(w).i, &mat(h).i, out);
+        inverse64(w, h, c, &mw.i, &mh.i, out);
     }
     if dir != 0 {
         let t = out.clone();
@@ -228,6 +307,20 @@ pub fn inverse64(w: usize, h: usize, c: &[i32], mw: &[i32], mh: &[i32], out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn learned_roundtrip() {
+        for (w, h) in [(8, 8), (16, 8), (8, 32), (32, 32)] {
+            let r: Vec<i32> = (0..w * h).map(|i| ((i * 7919 + i * i * 31) % 401) as i32 - 200).collect();
+            let mut all: [Vec<f32>; 9] = Default::default();
+            forward_all(w, h, &r, &mut all);
+            for (k, c) in all.iter().enumerate() {
+                let q: Vec<i32> = c.iter().map(|x| (x * 16.0).round() as i32).collect();
+                let mut o = vec![];
+                inverse(LEARNED + k, w, h, &q, &mut o);
+                assert!(r.iter().zip(&o).all(|(a, b)| (a - b).abs() <= 1), "{w}x{h} {k}");
+            }
+        }
+    }
     #[test]
     fn roundtrip() {
         for (w, h) in [(4, 4), (8, 8), (16, 8), (8, 32), (32, 32)] {

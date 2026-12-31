@@ -2,6 +2,7 @@
 use crate::entropy::{Bits, Cls};
 use crate::predict::{dir_class, MODE_INTER};
 use crate::residual::{self, ResCtx};
+use crate::transform;
 
 /// 最上位ブロックの大きさ (log2)。
 pub const SB: usize = 8;
@@ -342,6 +343,7 @@ pub fn res_ctx(un: &Units, n: &Node, pl: usize, mode: u8, tx: u8, other: u8) -> 
         cls: dir_class(mode),
         other,
         dir: tx,
+        ktx: false,
     }
 }
 
@@ -375,6 +377,8 @@ pub struct FrameCtx {
     /// 使える参照フレームの数 (0: I フレーム)
     pub nref: usize,
     pub dirtx: bool,
+    /// 動画: 学習した基底を使う
+    pub ktx: bool,
 }
 
 /// 葉の構文。復号時は `lf` を埋める。
@@ -387,15 +391,22 @@ pub fn code_leaf<S: Bits>(s: &mut S, un: &Units, fc: &FrameCtx, n: &Node, lf: &m
     for pl in 0..3 {
         let (w, h) = if pl == 0 { (w, h) } else { (w / 2, h / 2) };
         if pl == 0 {
-            lf.tx = if fc.dirtx && tx_allowed(n) { code_tx(s, n, mode, lf.tx) } else { 0 };
+            if !fc.ktx {
+                lf.tx = if fc.dirtx && tx_allowed(n) { code_tx(s, n, mode, lf.tx) } else { 0 };
+            }
         } else if pl == 1 {
             lf.cmode = code_cmode(s, un, n, mode, lf.nb[0], lf.cmode);
         }
         if dec {
             lf.q[pl] = vec![0; w.min(32) * h.min(32)];
         }
-        let rc = res_ctx(un, n, pl, mode, if pl == 0 { lf.tx } else { 0 }, other);
-        lf.nb[pl] = residual::code(s, w, h, &rc, &mut lf.q[pl]) as u8;
+        let mut rc = res_ctx(un, n, pl, mode, if pl == 0 { lf.tx } else { 0 }, other);
+        rc.ktx = pl == 0 && fc.ktx && transform::learned_ok(w, h);
+        let (nb, tx) = residual::code(s, w, h, &rc, &mut lf.q[pl]);
+        lf.nb[pl] = nb as u8;
+        if rc.ktx {
+            lf.tx = tx;
+        }
         other = if pl == 1 { lf.nb[1] + 1 } else { 0 };
     }
 }

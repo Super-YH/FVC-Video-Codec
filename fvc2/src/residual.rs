@@ -1,7 +1,7 @@
 //! 残差: 係数をバンドに分け、各バンドをピラミッド格子 (PVQ: L1 ノルム K の整数ベクトル) として符号化する。
 //! バンドごとに K を先に送り、K 個のパルスの置き場所を文脈混合で送る。利得は K × 量子化幅で決まる。
 use crate::entropy::{Bits, Cls, Cost, Frozen};
-use crate::transform::{CQ, KEEP};
+use crate::transform::{CQ, KEEP, LEARNED};
 use std::sync::OnceLock;
 
 /// バンドの終わり (走査順の係数の個数)。
@@ -58,8 +58,10 @@ pub struct ResCtx {
     pub cls: u8,
     /// 色差 V: U の有効バンド数 + 1
     pub other: u8,
-    /// 変換の向き
+    /// 変換の向き (方向走査 DCT のとき 1..=6、学習した基底のとき `LEARNED` + 1..=8)
     pub dir: u8,
+    /// 学習した基底を選べるブロックか (有効な係数があるときだけ種類を送る)
+    pub ktx: bool,
 }
 
 #[inline]
@@ -81,7 +83,8 @@ fn qb(n: usize) -> u32 {
 }
 
 /// 残差の構文。`q` は係数の位置の順 (kw*kh)。復号時は 0 で初期化して渡す。戻り値は有効バンド数。
-pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) -> usize {
+/// 有効バンド数と変換の種類を返す。
+pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) -> (usize, u8) {
     let mut nb = 0;
     if !s.is_dec() {
         let last = scan(w, h).pos.iter().rposition(|&p| q[p as usize] != 0);
@@ -96,7 +99,7 @@ fn bands(last: usize) -> usize {
 }
 
 /// `code` の、有効バンド数 `nb` を呼び出し側が知っている形 (復号時は無視する)。
-fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], nb: usize) -> usize {
+fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], nb: usize) -> (usize, u8) {
     let sc = scan(w, h);
     let (lw, lh) = (lg(w), lg(h));
     let sz = ((lw + lh) / 2 - 2).min(6) as u32; // 0..6
@@ -125,6 +128,18 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
         k += 1;
     }
     let nb = k;
+    let (mut tx, mut cd, mut dir) = (rc.dir, cd, rc.dir as u32);
+    if rc.ktx {
+        dir = 0;
+        if nb > 0 {
+            tx = code_kind(s, sz, cd, nb, tx);
+            let k = tx.saturating_sub(LEARNED as u8);
+            if k > 0 {
+                cd = if k > 2 && k % 3 > 0 { 6 } else { 5 };
+                dir = 1 + (k / 3 > 0) as u32 + 2 * (k % 3 > 0) as u32;
+            }
+        }
+    }
     let kw = sc.kw as i32;
     let mut prev = 0u32; // 直前のバンドの密度
     let mut tot = 0u32;
@@ -189,7 +204,7 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
                     (u.min(15) as u32) | (v.min(15) as u32) << 4 | cd << 8 | ch << 11 | r.min(1) << 12,
                     r | qb(rest) << 3 | qb(en - st) << 7 | ch << 11,
                     nu | nv << 2 | nd.min(7) << 4 | r.min(3) << 7 | qb(rest) << 9 | ch << 13,
-                    (u.min(7) as u32) | (v.min(7) as u32) << 3 | (rc.dir as u32) << 6 | shape << 9 | sz << 11,
+                    (u.min(7) as u32) | (v.min(7) as u32) << 3 | (dir) << 6 | shape << 9 | sz << 11,
                 ];
                 let z = s.bit(Cls::Zero, &ctx, qb(rest) | r.min(7) << 4 | ch << 7, (m != 0) as u32);
                 if z == 0 {
@@ -216,7 +231,7 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
             let neg = {
                 let e = (i as u32).min(3);
                 let c = e | cd << 2 | ch << 5;
-                s.bit(Cls::Sign, &[c, e | (rc.dir as u32) << 2 | ch << 5], ch, (!dec && q[p as usize] < 0) as u32)
+                s.bit(Cls::Sign, &[c, e | (dir) << 2 | ch << 5], ch, (!dec && q[p as usize] < 0) as u32)
             };
             if dec {
                 q[p as usize] = if neg != 0 { -(m.min(1 << 20) as i32) } else { m.min(1 << 20) as i32 };
@@ -225,7 +240,21 @@ fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], n
             i += 1;
         }
     }
-    nb
+    (nb, tx)
+}
+
+/// 変換の種類: DCT かどうか、違えば縦横の組。
+fn code_kind<S: Bits>(s: &mut S, sz: u32, cd: u32, nb: usize, tx: u8) -> u8 {
+    let v = (tx as u32).saturating_sub(LEARNED as u32);
+    let nb = (nb as u32).min(15);
+    if s.bit(Cls::Tx, &[cd | sz << 3, 64 + nb, 128 + nb + 16 * sz], 0, (v != 0) as u32) == 0 {
+        return 0;
+    }
+    let mut t = 1u32;
+    for i in (0..3).rev() {
+        t = t << 1 | s.bit(Cls::Tx, &[256 + t + 8 * cd, 384 + t, 256 + t + 8 * sz], t, ((v.max(1) - 1) >> i) & 1);
+    }
+    LEARNED as u8 + 1 + (t & 7) as u8
 }
 
 /// 量子化幅 (小数 `CQ` ビット、10 ビット画素の直交変換の領域)。qp が 8 増えると 2 倍。
@@ -274,7 +303,7 @@ pub fn quantize(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32,
         return Quantized { q, bits: zero, dist: e0, nb: 0 };
     }
     let dist = |q: &[i32]| -> f32 { e0 + q.iter().zip(c).filter(|(q, _)| **q != 0).map(|(&q, &x)| (x - deq(q)).powi(2) - x * x).sum::<f32>() };
-    let cost = |q: &mut [i32]| { let mut s = Cost { m, c: 0.0 }; let nb = code(&mut s, w, h, rc, q); (s.c, nb) };
+    let cost = |q: &mut [i32]| { let mut s = Cost { m, c: 0.0 }; let nb = code(&mut s, w, h, rc, q).0; (s.c, nb) };
     let mut d = dist(&q);
     let (mut b, mut nb) = cost(&mut q);
     let mut j = d + lambda * b;
@@ -394,6 +423,10 @@ pub fn quantize_quick(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st
         }
         let mut bb = 0.0; // バンド数の符号の累計
         let mut acc = 0.0; // バンドの中身の累計
+        while k < log.len() && log[k].0 as usize == Cls::Tx as usize {
+            acc += log[k].1;
+            k += 1;
+        }
         let mut dist = e0;
         let mut cut = (jz, 0usize);
         let mut z = 0; // nz の番号
@@ -553,7 +586,7 @@ pub fn quantize_fast(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st:
     }
     let cost = |q: &mut [i32]| {
         let mut s = Cost { m, c: 0.0 };
-        let nb = code(&mut s, w, h, rc, q);
+        let nb = code(&mut s, w, h, rc, q).0;
         (s.c, nb)
     };
     if any {

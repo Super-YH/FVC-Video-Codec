@@ -24,7 +24,7 @@ pub struct Pic<'a> {
 impl<'a> Pic<'a> {
     pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a RefPic>, dirtx: bool) -> Self {
         let nref = refr.len();
-        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx }, ox: 0, oy: 0 }
+        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx, ktx: false }, ox: 0, oy: 0 }
     }
     pub fn step(&self, pl: usize) -> i32 {
         step(if pl == 0 { self.qp } else { self.cqp })
@@ -159,6 +159,8 @@ pub struct Effort {
     pub bi: usize,
     /// 符号量の計算を 2〜3 回で済ませる RD 量子化を使う
     pub quick: bool,
+    /// 学習した基底のうち、実際に量子化して比べる数 (動画)
+    pub ktx: usize,
 }
 
 pub struct Search<'a, 'b> {
@@ -243,6 +245,40 @@ impl Search<'_, '_> {
     /// 8x8 アダマール変換の絶対値和 (モードの粗い順位付け)。
     fn satd(res: &[i32], w: usize, _h: usize) -> f32 {
         predict::satd(res, w) as f32
+    }
+
+    /// 学習した基底も含めて変換を選び、量子化する。戻り値は (J (予測のビットを除く), 量子化の結果, 変換の番号)。
+    fn choose_tx(&self, n: &Node, mode: u8, res: &[i32], e: f32) -> (f32, residual::Quantized, u8) {
+        let (w, h) = (n.w(), n.h());
+        let (st, lam) = (self.pic.step(0), self.lambda);
+        let mut rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
+        rc.ktx = transform::learned_ok(w, h);
+        if !rc.ktx || e < lam * 12.0 {
+            let mut c = vec![];
+            transform::forward(0, w, h, res, &mut c);
+            let q = self.quant(w, h, &rc, &c, st, lam);
+            return ((e - residual::energy(&c)).max(0.0) + q.dist + lam * q.bits, q, 0);
+        }
+        thread_local!(static T: std::cell::RefCell<[Vec<f32>; 9]> = std::cell::RefCell::default());
+        T.with_borrow_mut(|all| {
+            transform::forward_all(w, h, res, all);
+            // 見積もりの良い順に、DCT と上位だけを実際に量子化する
+            let mut r: Vec<(f32, usize)> = all.iter().enumerate().map(|(k, c)| (residual::proxy(c, st, lam) + if k > 0 { 3.0 * lam } else { 0.0 }, k)).collect();
+            let j0 = r[0].0;
+            r.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut best: Option<(f32, residual::Quantized, u8)> = None;
+            let top: Vec<usize> = r.iter().take(self.ef.ktx).filter(|a| a.0 <= j0).map(|a| a.1).collect();
+            for k in std::iter::once(0).chain(top.into_iter().filter(|&k| k > 0)) {
+                let rc = residual::ResCtx { dir: if k > 0 { (transform::LEARNED + k) as u8 } else { 0 }, ..rc };
+                let q = self.quant(w, h, &rc, &all[k], st, lam);
+                let j = q.dist + lam * q.bits;
+                if best.as_ref().is_none_or(|b| j < b.0) {
+                    let tx = if q.nb > 0 { rc.dir } else { 0 };
+                    best = Some((j, q, tx));
+                }
+            }
+            best.unwrap()
+        })
     }
 
     fn guide_at(&self, x: usize, y: usize) -> (u8, Src) {
@@ -444,6 +480,14 @@ impl Search<'_, '_> {
         for (ci, cd) in cand.iter().enumerate() {
             let (mode, p, mb) = (cd.src[0].mode, &cd.p, cd.bits);
             let e = self.residual(0, n, p, &mut res);
+            if self.pic.fc.ktx {
+                let (j, q, tx) = self.choose_tx(n, mode, &res, e);
+                let j = j + lam * mb;
+                if best.as_ref().is_none_or(|b| j < b.0) {
+                    best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], cmode: 0 }, ci));
+                }
+                continue;
+            }
             let ntx = if self.pic.fc.dirtx && tx_allowed(n) && ci < self.ef.tx { transform::NDIR } else { 1 };
             // 変換の向きは見積もりで順位を付け、2D DCT と最良の 1 つだけを本評価する
             let mut txs = vec![0];
@@ -731,17 +775,14 @@ impl Search<'_, '_> {
         for (ci, cd) in cand.iter().enumerate() {
             let mode = cd.src[0].mode;
             let e = self.residual(0, n, &cd.p, &mut res);
-            transform::forward(0, w, h, &res, &mut c);
-            let ec = residual::energy(&c);
-            let rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
-            let q = self.quant(w, h, &rc, &c, st, lam);
-            let j = (e - ec).max(0.0) + q.dist + lam * (cd.bits + q.bits);
+            let (j, q, tx) = self.choose_tx(n, mode, &res, e);
+            let j = j + lam * cd.bits;
             if best.as_ref().is_none_or(|b| j < b.0) {
-                best = Some((j, Leaf { src: cd.src, blend: cd.blend, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
+                best = Some((j, Leaf { src: cd.src, blend: cd.blend, tx, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
             }
         }
         let (mut j, mut lf, ci) = best.unwrap();
-        self.pic.put(0, n, &cand[ci].p, &lf.q[0], 0, lf.nb[0]);
+        self.pic.put(0, n, &cand[ci].p, &lf.q[0], lf.tx, lf.nb[0]);
         self.hint = lf.src;
         let mode = lf.src[0].mode;
         // 色差: インターは輝度と同じ動き、イントラは輝度誘導と比べる

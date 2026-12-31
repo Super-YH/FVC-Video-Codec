@@ -40,7 +40,7 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0, quick: false, ktx: 0 }][k];
     Config { qp, effort, ..Config::default() }
 }
 
@@ -76,8 +76,8 @@ fn realtime_path_matches_encoder() {
             let (k, rd) = if k > 2 { (2, k - 2) } else { (k, 0) };
             let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, keep: rd as u8 * 2, rdoq: k > 1, satd: k > 0 });
             let effort = match rd {
-                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false },
-                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1 },
+                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0, quick: false, ktx: 0 },
+                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2, quick: rd == 1, ktx: rd },
             };
             let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, if rd == 2 { 16 } else { 8 }][k], qp_off: [-5, 4, 7, 9, 10, 11], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);

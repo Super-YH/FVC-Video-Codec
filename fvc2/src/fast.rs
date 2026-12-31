@@ -590,7 +590,7 @@ impl Ctx<'_> {
         }
         transform::forward(0, w, h, &t.res, &mut t.c);
         if self.c.rdoq {
-            let rc = ResCtx { chroma: pl > 0, nl: 15, na: 15, cls: 4, other: 0, dir: 0 };
+            let rc = ResCtx { chroma: pl > 0, nl: 15, na: 15, cls: 4, other: 0, dir: 0, ktx: false };
             let q = quantize(self.fz, w, h, &rc, &t.c, self.st[pl], self.lam * 0.8);
             if q.nb == 0 {
                 return (q.q, false);
