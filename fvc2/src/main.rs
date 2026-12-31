@@ -74,6 +74,7 @@ struct Opt {
     lambda: Option<f32>,
     keyint: Option<usize>,
     gop: Option<usize>,
+    qpoff: Option<Vec<i32>>,
     target: Option<usize>,
     frames: Option<usize>,
     seek: usize,
@@ -117,6 +118,7 @@ fn opts(a: &[String]) -> R<Opt> {
                 })
             }
             "--cqp" => o.cqp = Some(num(k, v()?)?),
+            "--qpoff" => o.qpoff = Some(v()?.split(',').map(|s| num(k, s)).collect::<R<Vec<i32>>>()?),
             "--lambda" => o.lambda = Some(num(k, v()?)?),
             "--keyint" => o.keyint = Some(num(k, v()?)?),
             "--gop" => {
@@ -161,7 +163,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         keyint: o.keyint.unwrap_or(250),
         fast,
         gop: if video { o.gop.unwrap_or(8) } else { 1 },
-        qp_off: if video { [-5, 4, 7, 9] } else { [0; 4] },
+        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 4]>::try_from) { v } else if video { [-5, 4, 7, 9] } else { [0; 4] },
         ..d
     };
     (c, name)

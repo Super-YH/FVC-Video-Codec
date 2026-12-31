@@ -52,52 +52,79 @@ pub fn small(p: &Plane) -> Plane {
 
 const CB: usize = 32; // 粗い推定のブロック (輝度の画素)
 
-/// 粗い動き (整数画素)。1/4 縮小画像の 8x8 ブロックごと。
-fn coarse(a: &Plane, b: &Plane) -> (usize, Vec<(i16, i16)>) {
-    let (bw, bh) = (a.w.div_ceil(CB / 4), a.h.div_ceil(CB / 4));
+/// 縮小画像の 8x8 ブロックごとの動き (縮小画像の画素単位)。`up`: 1 段粗い動き場 (幅, 値) を 4 倍して初期値にする。
+fn level(a: &Plane, b: &Plane, up: Option<&(usize, Vec<(i16, i16)>)>, range: i32) -> (usize, Vec<(i16, i16)>) {
+    let (bw, bh) = (a.w.div_ceil(8), a.h.div_ceil(8));
     let mut out = vec![(0i16, 0i16); bw * bh];
-    if a.w < 16 || a.h < 16 {
+    if a.w < 8 || a.h < 8 {
         return (bw, out);
     }
-    let m = 16usize;
-    let r = predict::RefPlane::new(b, m + 8);
+    let r = predict::RefPlane::new(b, 32);
     par_chunks(&mut out, bw, |by, row| {
         let mut prev = (0i32, 0i32);
         for (bx, o) in row.iter_mut().enumerate() {
             let (x, y) = ((bx * 8).min(a.w - 8), (by * 8).min(a.h - 8));
             let src = &a.v[y * a.w + x..];
-            let cost = |mx: i32, my: i32| -> u32 {
+            let cost = |mx: i32, my: i32, p: (i32, i32)| -> u32 {
                 let q = r.off(x as i32 + mx, y as i32 + my, 8, 8);
-                sad(src, a.w, &r.v[q..], r.s, 8, 8) + ((mx - prev.0).abs() + (my - prev.1).abs()) as u32 * 4
+                sad(src, a.w, &r.v[q..], r.s, 8, 8) + ((mx - p.0).abs() + (my - p.1).abs()).min(64) as u32 * 4
             };
-            let mut best = (cost(0, 0), 0, 0);
-            let c = cost(prev.0, prev.1);
-            if c < best.0 {
-                best = (c, prev.0, prev.1);
+            let mut best = (cost(0, 0, prev), 0, 0);
+            let mut c = [prev; 5];
+            if let Some((uw, uv)) = up {
+                let uh = uv.len() / uw;
+                let g = |i: usize, j: usize| { let m = uv[j.min(uh - 1) * uw + i.min(uw - 1)]; (m.0 as i32 * 4, m.1 as i32 * 4) };
+                // 親と、最も近い隣の親
+                let (ux, uy) = (bx / 4, by / 4);
+                let nx = if bx % 4 < 2 { ux.saturating_sub(1) } else { ux + 1 };
+                let ny = if by % 4 < 2 { uy.saturating_sub(1) } else { uy + 1 };
+                c = [prev, g(ux, uy), g(nx, uy), g(ux, ny), g(nx, ny)];
+            }
+            for m in c {
+                let k = cost(m.0, m.1, prev);
+                if k < best.0 {
+                    best = (k, m.0, m.1);
+                }
             }
             if best.0 > 64 * 10 {
-                // 2 画素おきの格子 → 周囲の仕上げ
-                for my in (-(m as i32)..=m as i32).step_by(2) {
-                    for mx in (-(m as i32)..=m as i32).step_by(2) {
-                        let c = cost(mx, my);
-                        if c < best.0 {
-                            best = (c, mx, my);
+                // 2 画素おきの格子
+                let (cx, cy) = if up.is_some() { (best.1, best.2) } else { (0, 0) };
+                for my in (cy - range..=cy + range).step_by(2) {
+                    for mx in (cx - range..=cx + range).step_by(2) {
+                        let k = cost(mx, my, prev);
+                        if k < best.0 {
+                            best = (k, mx, my);
                         }
                     }
                 }
             }
-            let (cx, cy) = (best.1, best.2);
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
-                let c = cost(cx + dx, cy + dy);
-                if c < best.0 {
-                    best = (c, cx + dx, cy + dy);
+            for _ in 0..3 {
+                let (cx, cy) = (best.1, best.2);
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    let k = cost(cx + dx, cy + dy, prev);
+                    if k < best.0 {
+                        best = (k, cx + dx, cy + dy);
+                    }
+                }
+                if (cx, cy) == (best.1, best.2) {
+                    break;
                 }
             }
             prev = (best.1, best.2);
-            *o = ((best.1 * 4) as i16, (best.2 * 4) as i16);
+            *o = (best.1 as i16, best.2 as i16);
         }
     });
     (bw, out)
+}
+
+/// 粗い動き: 1/16 縮小で広く (±256 画素)、1/4 縮小で狭く探す。1/4 画素単位で返す。
+fn coarse(a: &Plane, b: &Plane) -> (usize, Vec<(i16, i16)>) {
+    let top = level(&small(a), &small(b), None, 16);
+    let (w, mut v) = level(a, b, Some(&top), 6);
+    for m in &mut v {
+        *m = ((m.0 * 16).clamp(-4096, 4092), (m.1 * 16).clamp(-4096, 4092));
+    }
+    (w, v)
 }
 
 fn threads() -> usize {
