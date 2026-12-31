@@ -16,12 +16,15 @@ pub struct Pic<'a> {
     pub qp: i32,
     pub cqp: i32,
     pub fc: FrameCtx,
+    /// この画像が全体の一部を切り出したものである場合の、左上の位置 (輝度の画素)
+    pub ox: usize,
+    pub oy: usize,
 }
 
 impl<'a> Pic<'a> {
     pub fn new(w: usize, h: usize, qp: i32, cqp: i32, refr: Vec<&'a RefPic>, dirtx: bool) -> Self {
         let nref = refr.len();
-        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx } }
+        Pic { rec: Frame::new(w, h), un: Units::new(w, h), refr, qp, cqp, fc: FrameCtx { nref, dirtx }, ox: 0, oy: 0 }
     }
     pub fn step(&self, pl: usize) -> i32 {
         step(if pl == 0 { self.qp } else { self.cqp })
@@ -74,7 +77,7 @@ impl<'a> Pic<'a> {
         let (w, h) = (n.w() >> c, n.h() >> c);
         if s.mode == MODE_INTER {
             let r = self.refr[s.rf as usize];
-            predict::motion(&r.p[pl], n.x >> c, n.y >> c, w, h, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out);
+            predict::motion(&r.p[pl], (n.x + self.ox) >> c, (n.y + self.oy) >> c, w, h, (s.mv.0 as i32, s.mv.1 as i32), pl > 0, out);
         } else {
             match bd {
                 Some(b) => predict::intra(s.mode as usize, b, w, h, out),
@@ -152,6 +155,8 @@ pub struct Effort {
     pub tx: usize,
     /// 動画用の速いイントラ決定 (方向は粗から密へ降下、量子化は丸めだけ)
     pub fast: bool,
+    /// 2 枚の動きを交互に取り直す回数 (動画)
+    pub bi: usize,
 }
 
 pub struct Search<'a, 'b> {
@@ -164,6 +169,10 @@ pub struct Search<'a, 'b> {
     /// 同じ位置・大きさ・周囲の葉の結果の使い回し
     pub memo: HashMap<u64, (f32, Leaf, Saved)>,
     pub par: bool,
+    /// 動画の RD 決定用の動き推定
+    /// 直前に決めた葉の予測 (分割後の動き推定の出発点)
+    pub hint: [Src; 2],
+    pub me: Option<&'b crate::fast::Ctx<'b>>,
 }
 
 #[derive(Clone)]
@@ -348,6 +357,9 @@ impl Search<'_, '_> {
 
     /// 葉として最良の符号化を求め、復元した状態にする。
     fn leaf_eval(&mut self, n: &Node) -> (f32, Leaf) {
+        if self.me.is_some() {
+            return self.leaf_video(n);
+        }
         if self.ef.fast {
             return self.leaf_fast(n);
         }
@@ -493,22 +505,19 @@ impl Search<'_, '_> {
         (j, lf)
     }
 
-    /// 速いイントラ決定。
-    pub fn leaf_fast(&mut self, n: &Node) -> (f32, Leaf) {
-        const ROUND: f32 = 0.36;
+    /// イントラのモードを、代表的な方向から周囲へ降りて決める。
+    fn intra_mode(&self, n: &Node, bd: &predict::Border) -> u8 {
         let (w, h) = (n.w(), n.h());
-        let lam = self.lambda;
-        let sl = lam.sqrt() * 0.9;
-        let bd = self.pic.border(0, n);
+        let sl = self.lambda.sqrt() * 0.9;
         let mut res = vec![];
         let mut p = vec![];
-        let mut best: (f32, u8, Vec<i32>) = (f32::MAX, 0, vec![]);
-        let mut test = |mode: u8, best: &mut (f32, u8, Vec<i32>)| {
-            predict::intra(mode as usize, &bd, w, h, &mut p);
+        let mut best: (f32, u8) = (f32::MAX, 0);
+        let mut test = |mode: u8, best: &mut (f32, u8)| {
+            predict::intra(mode as usize, bd, w, h, &mut p);
             self.residual(0, n, &p, &mut res);
             let j = Self::satd(&res, w, h) + sl * self.src_bits(n, Src { mode, ..Src::default() });
             if j < best.0 {
-                *best = (j, mode, p.clone());
+                *best = (j, mode);
             }
         };
         test(0, &mut best);
@@ -525,7 +534,19 @@ impl Search<'_, '_> {
                 }
             }
         }
-        let (_, mode, pred) = best;
+        best.1
+    }
+
+    /// 速いイントラ決定。
+    pub fn leaf_fast(&mut self, n: &Node) -> (f32, Leaf) {
+        const ROUND: f32 = 0.36;
+        let (w, h) = (n.w(), n.h());
+        let lam = self.lambda;
+        let bd = self.pic.border(0, n);
+        let mut res = vec![];
+        let mode = self.intra_mode(n, &bd);
+        let mut pred = vec![];
+        predict::intra(mode as usize, &bd, w, h, &mut pred);
         let mut lf = Leaf { src: [Src { mode, ..Src::default() }, Src::default()], ..Leaf::default() };
         let mut bits = self.src_bits(n, lf.src[0]);
         let mut c = vec![];
@@ -571,6 +592,146 @@ impl Search<'_, '_> {
         (dist + lam * bits, lf)
     }
 
+    /// 動画の葉: 動き推定・2 枚の重み付き和・継承・イントラの候補を並べ、上位を実際に量子化して選ぶ。
+    fn leaf_video(&mut self, n: &Node) -> (f32, Leaf) {
+        struct Cand {
+            j: f32,
+            src: [Src; 2],
+            blend: u8,
+            p: Vec<i32>,
+            bits: f32,
+        }
+        let me = self.me.unwrap();
+        let (w, h) = (n.w(), n.h());
+        let (lam, sl) = (self.lambda, self.lambda.sqrt() * 0.9);
+        let none = Src::default();
+        let mut res = vec![];
+        let mut cand: Vec<Cand> = vec![];
+        let abs = Node { x: n.x + self.pic.ox, y: n.y + self.pic.oy, ..*n };
+        let add = |s: &Self, src: [Src; 2], blend: u8, res: &mut Vec<i32>, cand: &mut Vec<Cand>| -> f32 {
+            if let Some(c) = cand.iter().find(|c| c.src == src && c.blend == blend) {
+                return c.j;
+            }
+            let mut p = vec![];
+            let lf = Leaf { src, blend, ..Leaf::default() };
+            s.pic.weighted(0, n, &lf, &mut p);
+            s.residual(0, n, &p, res);
+            let bits = s.pred_bits(n, src, blend);
+            let j = Self::satd(res, w, h) + sl * bits;
+            cand.push(Cand { j, src, blend, p, bits });
+            j
+        };
+        // 周囲の予測の継承と、動き推定の出発点
+        let (x, y) = (n.x as i32, n.y as i32);
+        let nref = self.pic.fc.nref;
+        let mut start: [Vec<(i32, i32)>; 2] = [vec![], vec![]];
+        for (i, (a, b)) in [(x - 1, y + h as i32 - 1), (x + w as i32 - 1, y - 1), (x + w as i32, y - 1), (x - 1, y - 1)].into_iter().enumerate() {
+            let Some(u) = self.pic.un.get(a, b).copied().filter(|u| u.mode == MODE_INTER) else { continue };
+            for s in u.src[..1 + (u.blend > 0) as usize].iter().filter(|s| s.mode == MODE_INTER) {
+                start[s.rf as usize].push((s.mv.0 as i32, s.mv.1 as i32));
+            }
+            if i < 2 {
+                add(self, if u.blend > 0 { u.src } else { [u.src[0], none] }, u.blend, &mut res, &mut cand);
+            }
+        }
+        for s in self.hint.iter().filter(|s| s.mode == MODE_INTER) {
+            start[s.rf as usize].push((s.mv.0 as i32, s.mv.1 as i32));
+        }
+        let mut one: [Option<(f32, Src)>; 2] = [None, None];
+        for rf in 0..nref {
+            let mut c = std::mem::take(&mut start[rf]);
+            let pred = c.first().copied().unwrap_or((0, 0));
+            c.extend(me.starts(&abs, rf));
+            c.push((0, 0));
+            let s = me.search(&abs, rf as u8, &c, pred).src;
+            let j = add(self, [s, none], 0, &mut res, &mut cand);
+            one[rf] = Some((j, s));
+        }
+        if let [Some(a), Some(b)] = one {
+            // 良い方を固定して、もう一方を「和が原画に合う」ように取り直す
+            let (f, g) = if a.0 <= b.0 { (a.1, b.1) } else { (b.1, a.1) };
+            let mut o = [f, g];
+            let mut last = add(self, o, 1, &mut res, &mut cand);
+            for it in 0..self.ef.bi {
+                let k = 1 - it % 2;
+                let s = me.refine_bi(&abs, o[1 - k], o[k]);
+                if s == o[k] {
+                    break;
+                }
+                let mut q = o;
+                q[k] = s;
+                let j = add(self, q, 1, &mut res, &mut cand);
+                if j >= last {
+                    break;
+                }
+                (o, last) = (q, j);
+            }
+            if self.ef.blend > 0 {
+                for bl in [2, 3] {
+                    add(self, o, bl, &mut res, &mut cand);
+                }
+            }
+        }
+        let bj = cand.iter().map(|c| c.j).fold(f32::MAX, f32::min);
+        // 誤差が大きいときだけイントラも候補にする
+        if bj > (w * h) as f32 * me.quiet * 2.0 && n.lw <= 6 && n.lh <= 6 {
+            let bd = self.pic.border(0, n);
+            if bd.any {
+                let m = self.intra_mode(n, &bd);
+                add(self, [Src { mode: m, ..none }, none], 0, &mut res, &mut cand);
+            }
+        }
+        cand.sort_by(|a, b| a.j.total_cmp(&b.j));
+        cand.truncate(self.ef.modes);
+        let st = self.pic.step(0);
+        let mut best: Option<(f32, Leaf, usize)> = None;
+        let mut c = vec![];
+        for (ci, cd) in cand.iter().enumerate() {
+            let mode = cd.src[0].mode;
+            let e = self.residual(0, n, &cd.p, &mut res);
+            transform::forward(0, w, h, &res, &mut c);
+            let ec: f32 = c.iter().map(|x| x * x).sum();
+            let rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
+            let q = quantize(self.m, w, h, &rc, &c, st, lam);
+            let j = (e - ec).max(0.0) + q.dist + lam * (cd.bits + q.bits);
+            if best.as_ref().is_none_or(|b| j < b.0) {
+                best = Some((j, Leaf { src: cd.src, blend: cd.blend, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
+            }
+        }
+        let (mut j, mut lf, ci) = best.unwrap();
+        self.pic.put(0, n, &cand[ci].p, &lf.q[0], 0, lf.nb[0]);
+        self.hint = lf.src;
+        let mode = lf.src[0].mode;
+        // 色差: インターは輝度と同じ動き、イントラは輝度誘導と比べる
+        let mut bc = (f32::MAX, 1, [vec![], vec![]]);
+        for cm in if mode == MODE_INTER { 1..2u8 } else { 0..2 } {
+            let mut ps = [vec![], vec![]];
+            let e = (1..3).map(|pl| { self.pic.chroma_pred(n, &lf, cm, pl, &mut ps[pl - 1]); self.residual(pl, n, &ps[pl - 1], &mut res) }).sum::<f32>();
+            if e < bc.0 {
+                bc = (e, cm, ps);
+            }
+        }
+        lf.cmode = bc.1;
+        let mut s = Cost { m: self.m, c: 0.0 };
+        code_cmode(&mut s, &self.pic.un, n, mode, lf.nb[0], lf.cmode);
+        j += lam * s.c;
+        let mut other = 0;
+        for pl in 1..3 {
+            let e = self.residual(pl, n, &bc.2[pl - 1], &mut res);
+            transform::forward(0, w / 2, h / 2, &res, &mut c);
+            let ec: f32 = c.iter().map(|x| x * x).sum();
+            let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
+            let q = quantize(self.m, w / 2, h / 2, &rc, &c, self.pic.step(pl), lam);
+            j += (e - ec).max(0.0) + q.dist + lam * q.bits;
+            other = if pl == 1 { q.nb as u8 + 1 } else { 0 };
+            lf.nb[pl] = q.nb as u8;
+            lf.q[pl] = q.q;
+            self.pic.put(pl, n, &bc.2[pl - 1], &lf.q[pl], 0, lf.nb[pl]);
+        }
+        self.pic.un.fill(n.x, n.y, w, h, unit_of(n, &lf));
+        (j, lf)
+    }
+
     /// 高速経路の仕上げ: 符号化順にたどり、イントラの葉を周囲の復元画素から求める。
     pub fn finish_intra(&mut self, n: &Node, t: &mut Tree) {
         if n.x >= self.pic.un.w * 8 || n.y >= self.pic.un.h * 8 {
@@ -606,10 +767,10 @@ impl Search<'_, '_> {
         let mut lim = limit;
         let bits: Vec<f32> = [Split::None, Split::Quad, Split::Hor, Split::Ver].iter().map(|&s| if forced || !n.allow(s) { 0.0 } else { self.split_bits(n, s) }).collect();
         let mut simple = false;
-        if !forced && !(self.ef.fast && n.lw > 6) {
+        if !forced && !(self.ef.fast && self.me.is_none() && n.lw > 6) {
             let (j, lf) = self.leaf(n);
             let j = j + bits[0];
-            simple = lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5);
+            simple = lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
             if j < lim {
                 lim = j;
                 bs = Some(self.save(n));
@@ -618,7 +779,7 @@ impl Search<'_, '_> {
             self.restore(n, &clean);
         }
         let sps: Vec<(usize, Split)> = [Split::Hor, Split::Ver, Split::Quad].into_iter().enumerate().filter(|&(_, sp)| !(!n.allow(sp) || (forced && sp != Split::Quad) || (sp != Split::Quad && n.bt >= self.ef.bt) || simple)).collect();
-        if self.par && !self.ef.fast && n.lw.max(n.lh) >= 5 && n.lw.max(n.lh) <= 6 && sps.len() > 1 {
+        if self.par && self.me.is_none() && !self.ef.fast && n.lw.max(n.lh) >= 5 && n.lw.max(n.lh) <= 6 && sps.len() > 1 {
             // 分割の枝を並列に評価する
             let me = &*self;
             let r: Vec<_> = std::thread::scope(|sc| {
@@ -627,7 +788,7 @@ impl Search<'_, '_> {
                     .map(|&(i, sp)| {
                         let b = bits[[2, 3, 1][i]];
                         sc.spawn(move || {
-                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), par: me.par && n.lw.min(n.lh) > 5 };
+                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, par: me.par && n.lw.min(n.lh) > 5 };
                             let mut j = b;
                             let mut v = vec![];
                             for c in n.children(sp) {

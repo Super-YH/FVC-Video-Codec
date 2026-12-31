@@ -5,6 +5,8 @@ use crate::residual::{self, ResCtx};
 
 /// 最上位ブロックの大きさ (log2)。
 pub const SB: usize = 8;
+/// 動画の RD 決定で使う最上位ブロック (log2)。波状並列のため 256 より小さくする。
+pub const SB_VIDEO: usize = 6;
 /// 最小ブロック (log2)。
 pub const MINB: usize = 3;
 

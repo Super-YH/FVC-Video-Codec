@@ -142,12 +142,18 @@ fn opts(a: &[String]) -> R<Opt> {
 
 fn config(o: &Opt, video: bool) -> (Config, String) {
     let name = o.preset.clone().unwrap_or(if video { "fast" } else { "slower" }.into());
-    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false };
-    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true };
+    let e = |modes, bt, tx, blend| Effort { modes, bt, tx, blend, fast: false, bi: 0 };
+    let quick = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0 };
+    let v = |modes, bt, blend, bi| Effort { modes, bt, tx: 0, blend, fast: false, bi };
+    let rdme = Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, rdoq: true, satd: true });
     let (effort, fast) = match name.as_str() {
         "ultrafast" => (quick, Some(FastCfg { subpel: 0, small: false, ref2: true, round: 0.28, quiet: 0.07, rdoq: false, satd: false })),
         "fast" => (quick, Some(FastCfg { subpel: 1, small: true, ref2: true, round: 0.28, quiet: 0.07, rdoq: false, satd: true })),
         "medium" => (quick, Some(FastCfg { subpel: 2, small: true, ref2: true, round: 0.28, quiet: 0.035, rdoq: true, satd: true })),
+        // 動画は波状並列の RD 決定
+        "slow" if video => (v(2, 0, 0, 1), rdme),
+        "slower" if video => (v(3, 1, 1, 2), rdme),
+        "veryslow" | "placebo" if video => (v(5, 2, 1, 4), rdme),
         "slow" => (e(2, 0, 0, 0), None),
         "slower" => (e(3, 2, 1, 5), None),
         "veryslow" => (e(6, 3, 2, 8), None),
@@ -162,6 +168,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         filter: o.filter.unwrap_or(if fast.is_some() { 2 } else { 1 }),
         keyint: o.keyint.unwrap_or(250),
         fast,
+        rd: fast.is_some() && !effort.fast,
         gop: if video { o.gop.unwrap_or(8) } else { 1 },
         qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 4]>::try_from) { v } else if video { [-5, 4, 7, 9] } else { [0; 4] },
         ..d

@@ -7,7 +7,7 @@ use crate::model::*;
 use crate::predict::{self, RefPic};
 use crate::prof::section;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 pub const MAGIC: &[u8; 3] = b"FV2";
@@ -40,6 +40,8 @@ pub struct Config {
     pub par: bool,
     /// 動画用の高速経路
     pub fast: Option<fast::FastCfg>,
+    /// 動画: ブロックごとに実際の歪みとビット数で決める (波状並列)
+    pub rd: bool,
     /// 階層 GOP の長さ (1, 2, 4, 8)。1 なら B フレームなし
     pub gop: usize,
     /// qp の差: I フレーム、B フレームの階層 1, 2, 3
@@ -48,7 +50,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, gop: 1, qp_off: [0; 4] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, gop: 1, qp_off: [0; 4] }
     }
 }
 
@@ -128,9 +130,10 @@ impl Dpb {
     }
 }
 
-fn sbs(w: usize, h: usize) -> impl Iterator<Item = Node> {
-    let s = 1usize << SB;
-    (0..h).step_by(s).flat_map(move |y| (0..w).step_by(s).map(move |x| Node { x, y, lw: SB, lh: SB, bt: 0 }))
+/// 最上位ブロックの並び。`lw`: 大きさの log2。
+fn sbs(w: usize, h: usize, lw: usize) -> impl Iterator<Item = Node> {
+    let s = 1usize << lw;
+    (0..h).step_by(s).flat_map(move |y| (0..w).step_by(s).map(move |x| Node { x, y, lw, lh: lw, bt: 0 }))
 }
 
 /// 構文だけを書く (復元は探索側で済んでいる)。
@@ -193,15 +196,101 @@ fn decide_full(org: &Frame, refs: &[Arc<RefFrame>], cfg: &Config, qp: i32, enc: 
     let mut sp = Pic::new(w, h, qp, cqp, refs.iter().map(|r| &r.r).collect(), cfg.dirtx);
     let mut un = Units::new(w, h);
     let mut trees = vec![];
-    for n in sbs(w, h) {
+    for n in sbs(w, h, SB) {
         let snap = Frozen::new(&enc.m);
-        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), par: cfg.par };
+        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), par: cfg.par };
         let (_, mut t) = s.node(&n, f32::MAX).expect("search always finds a tree");
         sp = s.pic;
         write_tree(enc, &mut un, &sp.fc, &n, &mut t);
         trees.push(t);
     }
     Decided { trees, rec: sp.rec, un }
+}
+
+/// 波状並列の RD 決定。64x64 ごとに周囲だけを切り出した小さな画像で探索し、結果を書き戻す。
+#[allow(clippy::too_many_arguments)]
+fn decide_wave(org: &Frame, small: &Plane, poc: i32, refs: &[Arc<RefFrame>], cfg: &Config, qp: i32, fast: fast::FastCfg, fz: &Frozen) -> Decided {
+    const M: usize = 8; // 上と左に持つ余白
+    let (w, h) = (org.p[0].w, org.p[0].h);
+    let cqp = (qp + cfg.cqp_off).clamp(0, 127);
+    let s = 1 << SB_VIDEO;
+    let (bw, bh) = (w.div_ceil(s), h.div_ceil(s));
+    let lam = lambda(cfg, qp);
+    let cx = (!refs.is_empty()).then(|| fast::prepare(org, small, poc, refs, qp, cqp, lam, fast, fz));
+    let glob = Mutex::new((Frame::new(w, h), Units::new(w, h), (0..bw * bh).map(|_| None).collect::<Vec<Option<Tree>>>()));
+    fast::wavefront(bw, bh, |bx, by| {
+        let (x, y) = (bx * s, by * s);
+        let (x0, y0) = (x.saturating_sub(M), y.saturating_sub(M));
+        let (x1, y1) = ((x + 2 * s).min(w), (y + s).min(h));
+        let mut pic = Pic::new(x1 - x0, y1 - y0, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
+        (pic.ox, pic.oy) = (x0, y0);
+        let mut o = Frame::new(x1 - x0, y1 - y0);
+        for pl in 0..3 {
+            copy_rect(&org.p[pl], x0 >> (pl > 0) as usize, y0 >> (pl > 0) as usize, &mut o.p[pl]);
+        }
+        {
+            let g = glob.lock().unwrap();
+            for pl in 0..3 {
+                copy_rect(&g.0.p[pl], x0 >> (pl > 0) as usize, y0 >> (pl > 0) as usize, &mut pic.rec.p[pl]);
+            }
+            for j in 0..pic.un.h {
+                let k = (y0 / 8 + j) * g.1.w + x0 / 8;
+                let l = j * pic.un.w;
+                let n = pic.un.w;
+                pic.un.v[l..l + n].copy_from_slice(&g.1.v[k..k + n]);
+            }
+        }
+        let n = Node { x: x - x0, y: y - y0, lw: SB_VIDEO, lh: SB_VIDEO, bt: 0 };
+        // 右隣の 64x64 は枠の外と同じ扱いにならないよう、幅は画像全体の端でだけ切る
+        let mut sr = Search { pic, org: &o, m: fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx.as_ref(), hint: Default::default() };
+        let (_, t) = sr.node(&n, f32::MAX).expect("search always finds a tree");
+        let pic = sr.pic;
+        let mut g = glob.lock().unwrap();
+        for pl in 0..3 {
+            let c = (pl > 0) as usize;
+            let (px, py) = (n.x >> c, n.y >> c);
+            let (cw, ch) = ((s >> c).min(pic.rec.p[pl].w - px), pic.rec.p[pl].h - py);
+            let d = &mut g.0.p[pl];
+            let r = &pic.rec.p[pl];
+            for j in 0..ch {
+                let k = ((y >> c) + j) * d.w + (x >> c);
+                d.v[k..k + cw].copy_from_slice(&r.v[(py + j) * r.w + px..][..cw]);
+            }
+        }
+        for j in n.y / 8..pic.un.h {
+            for i in n.x / 8..pic.un.w.min(n.x / 8 + s / 8) {
+                let k = (y0 / 8 + j) * g.1.w + x0 / 8 + i;
+                g.1.v[k] = pic.un.v[j * pic.un.w + i];
+            }
+        }
+        g.2[by * bw + bx] = Some(t);
+    });
+    let (rec, un, trees) = glob.into_inner().unwrap();
+    Decided { trees: trees.into_iter().map(|t| t.unwrap()).collect(), rec, un }
+}
+
+fn copy_rect(s: &Plane, x: usize, y: usize, d: &mut Plane) {
+    for j in 0..d.h {
+        let k = (y + j) * s.w + x;
+        d.v[j * d.w..(j + 1) * d.w].copy_from_slice(&s.v[k..k + d.w]);
+    }
+}
+
+/// 16x16 ごとの、1 枚目の参照への動き (次のフレームの動き推定の初期値)。
+fn motion_field(un: &Units, poc: i32, refs: &[Arc<RefFrame>]) -> Vec<(i16, i16)> {
+    let d: Vec<i32> = refs.iter().map(|r| poc - r.poc).collect();
+    (0..un.h.div_ceil(2))
+        .flat_map(|y| (0..un.w.div_ceil(2)).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let u = &un.v[2 * y * un.w + 2 * x];
+            let s = u.src[0];
+            if s.mode != crate::predict::MODE_INTER {
+                return (0, 0);
+            }
+            let f = |v: i16| if s.rf == 0 || d[1] == 0 { v } else { (v as i32 * d[0] / d[1]).clamp(-4000, 4000) as i16 };
+            (f(s.mv.0), f(s.mv.1))
+        })
+        .collect()
 }
 
 fn lambda(cfg: &Config, qp: i32) -> f32 {
@@ -237,6 +326,8 @@ struct Header {
     dirtx: bool,
     filt: u8,
     refd: bool,
+    /// 最上位ブロックの log2
+    sb: usize,
     dpoc: i32,
     qp: i32,
     cqp: i32,
@@ -259,7 +350,7 @@ fn parse_header(b: &[u8]) -> Result<Header, String> {
         cqp = (qp + g(len + 1)? - 64).clamp(0, 127);
         len += 2;
     }
-    Ok(Header { ty, dirtx: t & 4 != 0, filt: (t >> 3 & 3) as u8, refd: t & 32 != 0, dpoc, qp, cqp, len })
+    Ok(Header { ty, dirtx: t & 4 != 0, filt: (t >> 3 & 3) as u8, refd: t & 32 != 0, sb: if t & 128 != 0 { SB_VIDEO } else { SB }, dpoc, qp, cqp, len })
 }
 
 pub struct Coded {
@@ -288,6 +379,8 @@ pub struct Encoder {
     last: i32,
     pend: Vec<(i32, Frame)>,
     model: Option<Model>,
+    /// 1 つ前に終わったフレームの後のモデル (RD 評価用)
+    frozen: Option<Arc<Frozen>>,
     job: Option<Job>,
     out: Vec<Coded>,
     /// 学習用に構文を記録する
@@ -302,13 +395,16 @@ fn frozen() -> &'static Frozen {
 
 impl Encoder {
     pub fn new(w: usize, h: usize, cfg: Config) -> Self {
-        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, job: None, out: vec![], record: false }
+        Encoder { cfg, w, h, dpb: Dpb::default(), n: 0, last: -1, pend: vec![], model: None, frozen: None, job: None, out: vec![], record: false }
     }
 
     fn finish_job(&mut self) {
         if let Some(j) = self.job.take() {
             let _t = section("wait entropy");
             let (c, m) = j.join().expect("entropy coder failed");
+            if self.cfg.rd {
+                self.frozen = Some(Arc::new(Frozen::new(&m)));
+            }
             self.model = Some(m);
             self.out.push(c);
         }
@@ -392,30 +488,42 @@ impl Encoder {
             fast::small(&org.p[0])
         };
         let (mut mvs, mut mdist) = (vec![], 0);
-        if let Some(fast) = cfg.fast {
+        let mut sb = SB;
+        if let (Some(fast), true) = (cfg.fast, cfg.rd) {
+            let _t = section("RD analysis");
+            sb = SB_VIDEO;
+            let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained())));
+            d = decide_wave(org, &small, poc, &refs, &cfg, qp, fast, &fz);
+            if !intra {
+                (mvs, mdist) = (motion_field(&d.un, poc, &refs), poc - refs[0].poc);
+            }
+            fc = FrameCtx { nref: refs.len(), dirtx: false };
+            self.finish_job();
+            enc = None;
+        } else if let Some(fast) = cfg.fast {
             let lam = lambda(&cfg, qp);
             let mut pic = Pic::new(org.p[0].w, org.p[0].h, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
             let mut trees;
             if intra {
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), par: false };
                 trees = vec![];
                 let _t = section("I frame");
-                for n in sbs(org.p[0].w, org.p[0].h) {
+                for n in sbs(org.p[0].w, org.p[0].h, SB) {
                     trees.push(s.node(&n, f32::MAX).unwrap().1);
                     s.memo.clear();
                 }
                 pic = s.pic;
             } else {
                 let _t = section("analyze");
-                let a = fast::analyze(org, &small, poc, &refs, qp, cqp, lam, fast, frozen());
+                let a = fast::analyze(&fast::prepare(org, &small, poc, &refs, qp, cqp, lam, fast, frozen()));
                 mvs = a.mvs;
                 mdist = poc - refs[0].poc;
                 drop(_t);
                 let _t = section("intra in P/B");
                 pic.rec = a.rec;
                 trees = a.trees;
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false };
-                for (n, t) in sbs(org.p[0].w, org.p[0].h).zip(&mut trees) {
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), par: false };
+                for (n, t) in sbs(org.p[0].w, org.p[0].h, SB).zip(&mut trees) {
                     s.finish_intra(&n, t);
                 }
                 pic = s.pic;
@@ -447,7 +555,8 @@ impl Encoder {
         }
         drop(t);
         let t = section("reference");
-        let head = frame_header(ty, qp, &Config { dirtx: fc.dirtx, ..cfg.clone() }, filt, refd, dpoc);
+        let mut head = frame_header(ty, qp, &Config { dirtx: fc.dirtx, ..cfg.clone() }, filt, refd, dpoc);
+        head[0] |= ((sb == SB_VIDEO) as u8) << 7;
         let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
         let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist });
         if refd {
@@ -465,7 +574,7 @@ impl Encoder {
                 let mut e = Enc::new(start.unwrap_or_else(Model::pretrained));
                 e.trace = record.then(Trace::default);
                 let mut un = Units::new(w, h);
-                for (n, t) in sbs(w, h).zip(&mut trees) {
+                for (n, t) in sbs(w, h, sb).zip(&mut trees) {
                     write_tree(&mut e, &mut un, &fc, &n, t);
                 }
                 e
@@ -616,7 +725,7 @@ impl<'a> Decoder<'a> {
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             let m = if intra { None } else { self.model.take() };
             let mut s = Dec::new(m.unwrap_or_else(Model::pretrained), &b[hd.len..]);
-            for n in sbs(w, h) {
+            for n in sbs(w, h, hd.sb) {
                 read_tree(&mut s, &mut pic, &n)?;
             }
             let Pic { rec, un, .. } = pic;
@@ -658,7 +767,7 @@ pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
         (o, c.rec.f.resized(w, h), qp, c.stat)
     };
     let mut light = cfg.clone();
-    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false };
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0 };
     light.filter = 0;
     let (mut lo, mut hi) = (0, 127);
     while lo < hi {

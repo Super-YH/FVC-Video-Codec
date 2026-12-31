@@ -40,7 +40,7 @@ fn decode(d: &[u8]) -> Result<Vec<Frame>, String> {
 }
 
 fn cfg(qp: i32, k: usize) -> Config {
-    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false }][k];
+    let effort = [Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0 }, Effort { modes: 3, bt: 2, tx: 2, blend: 5, fast: false, bi: 0 }][k];
     Config { qp, effort, ..Config::default() }
 }
 
@@ -72,10 +72,14 @@ fn realtime_path_matches_encoder() {
     use fvc2::fast::FastCfg;
     for (w, h) in [(120, 88), (333, 211), (16, 16), (8, 200)] {
         let fr: Vec<Frame> = (0..13).map(|t| picture(w, h, t)).collect();
-        for (qp, k) in [(20, 2), (64, 0), (64, 1), (90, 2)] {
+        for (qp, k) in [(20, 2), (64, 0), (64, 1), (90, 2), (20, 3), (70, 4)] {
+            let (k, rd) = if k > 2 { (2, k - 2) } else { (k, 0) };
             let fast = Some(FastCfg { subpel: k, small: k > 0, ref2: k > 1, round: 0.28, quiet: 0.05, rdoq: k > 1, satd: k > 0 });
-            let effort = Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true };
-            let c = Config { qp, effort, fast, filter: 2, gop: [1, 4, 8][k], qp_off: [-5, 4, 7, 9], keyint: 10, ..Config::default() };
+            let effort = match rd {
+                0 => Effort { modes: 1, bt: 0, tx: 0, blend: 0, fast: true, bi: 0 },
+                _ => Effort { modes: rd + 1, bt: rd * 2 - 2, tx: 0, blend: rd - 1, fast: false, bi: rd * 2 },
+            };
+            let c = Config { qp, effort, fast, rd: rd > 0, filter: 2, gop: [1, 4, 8][k], qp_off: [-5, 4, 7, 9], keyint: 10, ..Config::default() };
             let (d, r, t) = stream(&fr, c);
             assert_eq!(t[10], FrameType::I);
             assert!(w < 100 || t.contains(&FrameType::B) == (k > 0));
@@ -85,7 +89,7 @@ fn realtime_path_matches_encoder() {
                     let e = (0..r[i].p[p].v.len()).filter(|&j| o[i].p[p].v[j] != r[i].p[p].v[j]).collect::<Vec<_>>();
                     if !e.is_empty() {
                         let pw = r[i].p[p].w;
-                        panic!("{w}x{h} q{qp} level {k}: frame {i} plane {p}: {} pixels differ, first at ({}, {})", e.len(), e[0] % pw, e[0] / pw);
+                        panic!("{w}x{h} q{qp} level {k} rd {rd}: frame {i} plane {p}: {} pixels differ, first at ({}, {})", e.len(), e[0] % pw, e[0] / pw);
                     }
                 }
             }

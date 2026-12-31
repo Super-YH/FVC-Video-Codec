@@ -164,7 +164,8 @@ pub struct Out {
     pub mvs: Vec<(i16, i16)>,
 }
 
-struct Ctx<'a> {
+/// 動き推定に使う 1 フレーム分の情報。
+pub struct Ctx<'a> {
     fz: &'a Frozen,
     org: &'a Frame,
     refs: &'a [Arc<RefFrame>],
@@ -181,7 +182,7 @@ struct Ctx<'a> {
     /// 参照までの時間の距離 (過去が正)
     dist: [i32; 2],
     /// 1 画素あたりの絶対差がこれより小さければ、残差は量子化でほぼ消える
-    quiet: f32,
+    pub quiet: f32,
     c: FastCfg,
 }
 
@@ -194,9 +195,9 @@ fn mvd_bits(a: (i32, i32), b: (i32, i32)) -> f32 {
 
 /// 葉の候補: 参照元と、絶対差 + λ × 動きのビット数。
 #[derive(Clone, Copy)]
-struct Plan {
-    src: Src,
-    j: f32,
+pub struct Plan {
+    pub src: Src,
+    pub j: f32,
 }
 
 enum PNode {
@@ -252,7 +253,7 @@ impl Ctx<'_> {
     }
 
     /// 1 ブロックの動き推定。
-    fn search(&self, n: &Node, rf: u8, cand: &[(i32, i32)], pred: (i32, i32)) -> Plan {
+    pub fn search(&self, n: &Node, rf: u8, cand: &[(i32, i32)], pred: (i32, i32)) -> Plan {
         let lim = |v: (i32, i32)| (v.0.clamp(-4096, 4092), v.1.clamp(-4096, 4092));
         let ls = self.ls;
         let mut b = (f32::MAX, (0, 0));
@@ -329,6 +330,51 @@ impl Ctx<'_> {
             b.0 = B.with_borrow_mut(|t| self.dist(n, rf, b.1, t)) + ls * mvd_bits(b.1, pred);
         }
         Plan { src: Src { mode: MODE_INTER, rf, mv: (b.1 .0 as i16, b.1 .1 as i16) }, j: b.0 }
+    }
+
+    /// 時間方向と粗い推定からの出発点。
+    pub fn starts(&self, n: &Node, rf: usize) -> Vec<(i32, i32)> {
+        let c = Node { x: (n.x + n.w() / 2).min(self.w - 1), y: (n.y + n.h() / 2).min(self.h - 1), ..*n };
+        let mut v = self.cands(&c, rf, (0, 0), (0, 0));
+        v.drain(..3);
+        v
+    }
+
+    /// 1 つ目の予測 a を固定し、(a + b) / 2 が原画に合うように b を取り直す。
+    pub fn refine_bi(&self, n: &Node, a: Src, b: Src) -> Src {
+        let o = &self.org.p[0];
+        let (w, h) = (n.w(), n.h());
+        let m = |s: Src, out: &mut Vec<i32>| predict::motion(&self.refs[s.rf as usize].r.p[0], n.x, n.y, w, h, (s.mv.0 as i32, s.mv.1 as i32), false, out);
+        let (mut pa, mut buf) = (vec![], vec![]);
+        m(a, &mut pa);
+        // 目標 = 2 x 原画 - a
+        let mut t = vec![0i16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                t[y * w + x] = (2 * o.v[(n.y + y) * o.w + n.x + x] as i32 - pa[y * w + x]) as i16;
+            }
+        }
+        let cost = |s: Src, buf: &mut Vec<i32>| {
+            m(s, buf);
+            sad_pred(&t, w, buf, w) as f32 * 0.5 + self.ls * mvd_bits((s.mv.0 as i32, s.mv.1 as i32), (b.mv.0 as i32, b.mv.1 as i32))
+        };
+        let mut best = (cost(b, &mut buf), b);
+        for st in [4, 2, 1] {
+            for _ in 0..3 {
+                let c = best.1;
+                for d in [(-st, 0), (st, 0), (0, -st), (0, st)] {
+                    let s = Src { mv: ((c.mv.0 + d.0).clamp(-4096, 4092), (c.mv.1 + d.1).clamp(-4096, 4092)), ..b };
+                    let j = cost(s, &mut buf);
+                    if j < best.0 {
+                        best = (j, s);
+                    }
+                }
+                if best.1 == c {
+                    break;
+                }
+            }
+        }
+        best.1
     }
 
     /// 原画の周囲の画素を使ったイントラの見積もり。
@@ -714,9 +760,9 @@ impl State {
     }
 }
 
-/// P / B フレームの解析と復元。イントラの葉は `finish_intra` で埋める。
+/// 動き推定の準備 (粗い動きと、参照の動き場の伸縮)。
 #[allow(clippy::too_many_arguments)]
-pub fn analyze(org: &Frame, sm: &Plane, poc: i32, refs: &[Arc<RefFrame>], qp: i32, cqp: i32, lambda: f32, c: FastCfg, fz: &Frozen) -> Out {
+pub fn prepare<'a>(org: &'a Frame, sm: &Plane, poc: i32, refs: &'a [Arc<RefFrame>], qp: i32, cqp: i32, lambda: f32, c: FastCfg, fz: &'a Frozen) -> Ctx<'a> {
     let (w, h) = (org.p[0].w, org.p[0].h);
     let refs = if c.ref2 { refs } else { &refs[..1] };
     let dist: [i32; 2] = std::array::from_fn(|i| refs.get(i).map_or(1, |r| poc - r.poc));
@@ -728,11 +774,16 @@ pub fn analyze(org: &Frame, sm: &Plane, poc: i32, refs: &[Arc<RefFrame>], qp: i3
         r.mvs.iter().map(|m| (f(m.0), f(m.1))).collect()
     });
     let mw = w.div_ceil(16);
+    Ctx { fz, org, refs, pmv, cm, dist, w, h, mw, st: [step(qp), step(cqp), step(cqp)], lam: lambda, ls: lambda.sqrt() * 0.8, quiet: (step(qp) as f32 / 16.0 * c.quiet).max(1.2), c }
+}
+
+/// P / B フレームの高速な解析と復元。イントラの葉は `finish_intra` で埋める。
+pub fn analyze(cx: &Ctx) -> Out {
+    let (w, h, mw) = (cx.w, cx.h, cx.mw);
     let mut rec = Frame::new(w, h);
     let mut mvs = vec![(0, 0); mw * h.div_ceil(16)];
     let (bw, bh) = (w.div_ceil(64), h.div_ceil(64));
     let mut trees: Vec<Tree> = (0..bw * bh).map(|_| Tree::Split(Split::None, vec![])).collect();
-    let cx = Ctx { fz, org, refs, pmv, cm, dist, w, h, mw, st: [step(qp), step(cqp), step(cqp)], lam: lambda, ls: lambda.sqrt() * 0.8, quiet: (step(qp) as f32 / 16.0 * c.quiet).max(1.2), c };
     {
         let [a, b, d] = &mut rec.p;
         let mut rows: Vec<Row> = a
@@ -941,4 +992,32 @@ pub fn apply_filter(kind: u8, f: Frame, un: &Units, qp: i32, cqp: i32) -> Option
         }
         _ => None,
     }
+}
+
+/// 行ごとの波状並列: 行 y の x 番目は、行 y-1 の x+1 番目までが終わってから処理する。
+pub fn wavefront(bw: usize, bh: usize, f: impl Fn(usize, usize) + Sync) {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
+    let done: Vec<AtomicUsize> = (0..bh).map(|_| AtomicUsize::new(0)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads().min(bh) {
+            s.spawn(|| loop {
+                let y = next.fetch_add(1, Relaxed);
+                if y >= bh {
+                    break;
+                }
+                for x in 0..bw {
+                    if y > 0 {
+                        let mut k = 0u32;
+                        while done[y - 1].load(Acquire) < (x + 2).min(bw) {
+                            k += 1;
+                            if k < 200 { std::hint::spin_loop() } else { std::thread::yield_now() }
+                        }
+                    }
+                    f(x, y);
+                    done[y].store(x + 1, Release);
+                }
+            });
+        }
+    });
 }
