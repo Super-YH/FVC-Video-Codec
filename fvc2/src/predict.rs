@@ -373,6 +373,17 @@ pub fn sad_pred(o: &[i16], os: usize, p: &[i32], w: usize) -> u32 {
 }
 
 simd! {
+/// 2 x 原画 - 予測
+pub fn twice_minus(o: &[i16], os: usize, p: &[i32], w: usize, out: &mut [i16]) {
+    for (j, (t, p)) in out.chunks_exact_mut(w).zip(p.chunks_exact(w)).enumerate() {
+        for ((t, a), b) in t.iter_mut().zip(&o[j * os..j * os + w]).zip(p) {
+            *t = (2 * *a as i32 - b) as i16;
+        }
+    }
+}
+}
+
+simd! {
 /// 差 = 原画 - 予測。戻り値は 2 乗和。
 pub fn diff(o: &[i16], os: usize, p: &[i32], w: usize, out: &mut Vec<i32>) -> u64 {
     out.clear();

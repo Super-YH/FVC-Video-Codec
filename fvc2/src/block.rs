@@ -174,6 +174,8 @@ pub struct Search<'a, 'b> {
     /// 動画の RD 決定用の動き推定
     /// 直前に決めた葉の予測 (分割後の動き推定の出発点)
     pub hint: [Src; 2],
+    /// 速い見積もりによる分割 (最上位ブロックの中の 8x8 ごとの葉の log2 と動き)
+    pub guide: Vec<(u8, Src)>,
     pub me: Option<&'b crate::fast::Ctx<'b>>,
 }
 
@@ -232,6 +234,10 @@ impl Search<'_, '_> {
     /// 8x8 アダマール変換の絶対値和 (モードの粗い順位付け)。
     fn satd(res: &[i32], w: usize, _h: usize) -> f32 {
         predict::satd(res, w) as f32
+    }
+
+    fn guide_at(&self, x: usize, y: usize) -> (u8, Src) {
+        self.guide[(y + self.pic.oy) / 8 % 8 * 8 + (x + self.pic.ox) / 8 % 8]
     }
 
     fn pred_bits(&self, n: &Node, src: [Src; 2], blend: u8) -> f32 {
@@ -360,12 +366,29 @@ impl Search<'_, '_> {
         let mut srcs: Vec<Src> = (0..self.pic.refr.len() as u8).map(|rf| Src { mode: MODE_INTER, rf, mv: self.motion_search(n, rf) }).collect();
         srcs.extend((0..if bd.any { NMODE as u8 } else { 1 }).map(|mode| Src { mode, ..Src::default() }));
         let mut res = vec![];
-        for src in srcs {
+        let mut add = |src: Src, cand: &mut Vec<Cand>| {
             let mut p = vec![];
             self.pic.source(0, n, src, Some(&bd), &mut p);
             self.residual(0, n, &p, &mut res);
             let bits = self.src_bits(n, src);
             cand.push(Cand { j: Self::satd(&res, w, h) + sl * bits, src: [src, Src::default()], blend: 0, p, bits });
+        };
+        if self.ef.quick && bd.any {
+            // 代表的な方向から、良いものの周囲へ細かくする
+            srcs.retain(|s| s.mode < 3 || s.mode % 4 == 3 || s.mode == MODE_INTER);
+        }
+        for src in srcs {
+            add(src, &mut cand);
+        }
+        if self.ef.quick && bd.any {
+            for d in [2, 1] {
+                let Some(c) = cand.iter().filter(|c| (3..36).contains(&c.src[0].mode)).min_by(|a, b| a.j.total_cmp(&b.j)).map(|c| c.src[0].mode) else { break };
+                for m in [c.saturating_sub(d), c + d] {
+                    if (3..36).contains(&m) {
+                        add(Src { mode: m, ..Src::default() }, &mut cand);
+                    }
+                }
+            }
         }
         cand.sort_by(|a, b| a.j.total_cmp(&b.j));
         // 上位どうしの重み付き和。重みは最小二乗で求めて、最も近い段に丸める
@@ -616,9 +639,34 @@ impl Search<'_, '_> {
             }
         }
         let st = self.pic.step(0);
+        let sf = st as f32 / 16.0;
         let mut c = vec![];
+        // 継承した予測のままで残差がすべて 0 に量子化され、誤差も小さければ、動き推定をせずに決める
+        let mut skip = false;
+        if let Some(k) = (0..cand.len()).min_by(|&a, &b| cand[a].j.total_cmp(&cand[b].j)) {
+            let e = self.residual(0, n, &cand[k].p, &mut res);
+            if e < (w * h) as f32 * sf * sf * 0.02 {
+                transform::forward(0, w, h, &res, &mut c);
+                if residual::peak(&c) < 0.62 * sf {
+                    skip = true;
+                    cand.swap(0, k);
+                    cand.truncate(1);
+                }
+            }
+        }
+        if !skip {
         for s in self.hint.iter().filter(|s| s.mode == MODE_INTER) {
             start[s.rf as usize].push((s.mv.0 as i32, s.mv.1 as i32));
+        }
+        if !self.guide.is_empty() {
+            let mut p = Src::default();
+            for (a, b) in [(0, 0), (w / 2, h / 2)] {
+                let g = self.guide_at(n.x + a, n.y + b).1;
+                if g.mode == MODE_INTER && g != p {
+                    start[g.rf as usize].push((g.mv.0 as i32, g.mv.1 as i32));
+                    p = g;
+                }
+            }
         }
         let mut one: [Option<(f32, Src)>; 2] = [None, None];
         for rf in 0..nref {
@@ -666,6 +714,10 @@ impl Search<'_, '_> {
         }
         cand.sort_by(|a, b| a.j.total_cmp(&b.j));
         cand.truncate(self.ef.modes);
+        // 粗い評価で大きく劣る候補は量子化しない
+        let l = cand[0].j * 1.1;
+        cand.retain(|c| c.j <= l);
+        }
         let mut best: Option<(f32, Leaf, usize)> = None;
         for (ci, cd) in cand.iter().enumerate() {
             let mode = cd.src[0].mode;
@@ -748,7 +800,16 @@ impl Search<'_, '_> {
         let mut lim = limit;
         let bits: Vec<f32> = [Split::None, Split::Quad, Split::Hor, Split::Ver].iter().map(|&s| if forced || !n.allow(s) { 0.0 } else { self.split_bits(n, s) }).collect();
         let mut simple = false;
-        if !forced && !(self.ef.fast && self.me.is_none() && n.lw > 6) {
+        // 動きだけの速い見積もりがこのブロック全体をより細かく分けたなら、葉としては評価しない
+        let mut dive = !self.guide.is_empty() && !forced && n.lw > 3 && n.lh > 3;
+        if dive {
+            for y in (0..n.h()).step_by(8) {
+                for x in (0..n.w()).step_by(8) {
+                    dive &= (self.guide_at(n.x + x, n.y + y).0 as usize) < n.lw.min(n.lh);
+                }
+            }
+        }
+        if !forced && !dive && !(self.ef.fast && self.me.is_none() && n.lw > 6) {
             let (j, lf) = self.leaf(n);
             let j = j + bits[0];
             simple = lf.nb == [0; 3] && (n.lw + n.lh <= 8 || self.ef.fast && n.lw <= 5 || self.me.is_some());
@@ -769,7 +830,7 @@ impl Search<'_, '_> {
                     .map(|&(i, sp)| {
                         let b = bits[[2, 3, 1][i]];
                         sc.spawn(move || {
-                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, par: me.par && n.lw.min(n.lh) > 5 };
+                            let mut s = Search { pic: me.pic.clone(), org: me.org, m: me.m, lambda: me.lambda, wc: me.wc, ef: me.ef, memo: Default::default(), me: me.me, hint: me.hint, guide: vec![], par: me.par && n.lw.min(n.lh) > 5 };
                             let mut j = b;
                             let mut v = vec![];
                             for c in n.children(sp) {

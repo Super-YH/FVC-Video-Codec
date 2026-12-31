@@ -230,9 +230,13 @@ impl Ctx<'_> {
 
     /// 1/4 画素の位置の絶対差。半画素画像 2 点の平均で近似する。
     fn subsad(&self, n: &Node, rf: u8, mv: (i32, i32)) -> f32 {
-        let r = &self.refs[rf as usize];
         let o = &self.org.p[0];
-        let src = &o.v[n.y * o.w + n.x..];
+        self.subsad_to(&o.v[n.y * o.w + n.x..], o.w, n, rf, mv)
+    }
+
+    /// `subsad` の、原画の代わりに任意の目標 (幅 `os`) と比べる形。
+    fn subsad_to(&self, src: &[i16], os: usize, n: &Node, rf: u8, mv: (i32, i32)) -> f32 {
+        let r = &self.refs[rf as usize];
         let y = &r.r.p[0];
         // 半画素単位の点 -> (平面, 位置)
         let at = |hx: i32, hy: i32| -> &[i16] {
@@ -246,10 +250,10 @@ impl Ctx<'_> {
         };
         let a = at(mv.0 >> 1, mv.1 >> 1);
         if (mv.0 | mv.1) & 1 == 0 {
-            return sad(src, o.w, a, y.s, n.w(), n.h()) as f32;
+            return sad(src, os, a, y.s, n.w(), n.h()) as f32;
         }
         let b = at((mv.0 + 1) >> 1, (mv.1 + 1) >> 1);
-        predict::sad_avg(src, o.w, a, b, y.s, n.w(), n.h()) as f32
+        predict::sad_avg(src, os, a, b, y.s, n.w(), n.h()) as f32
     }
 
     /// 1 ブロックの動き推定。
@@ -345,26 +349,22 @@ impl Ctx<'_> {
         let o = &self.org.p[0];
         let (w, h) = (n.w(), n.h());
         let m = |s: Src, out: &mut Vec<i32>| predict::motion(&self.refs[s.rf as usize].r.p[0], n.x, n.y, w, h, (s.mv.0 as i32, s.mv.1 as i32), false, out);
-        let (mut pa, mut buf) = (vec![], vec![]);
+        let mut pa = vec![];
         m(a, &mut pa);
         // 目標 = 2 x 原画 - a
         let mut t = vec![0i16; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                t[y * w + x] = (2 * o.v[(n.y + y) * o.w + n.x + x] as i32 - pa[y * w + x]) as i16;
-            }
-        }
-        let cost = |s: Src, buf: &mut Vec<i32>| {
-            m(s, buf);
-            sad_pred(&t, w, buf, w) as f32 * 0.5 + self.ls * mvd_bits((s.mv.0 as i32, s.mv.1 as i32), (b.mv.0 as i32, b.mv.1 as i32))
+        predict::twice_minus(&o.v[n.y * o.w + n.x..], o.w, &pa, w, &mut t);
+        let cost = |s: Src| {
+            let mv = (s.mv.0 as i32, s.mv.1 as i32);
+            self.subsad_to(&t, w, n, s.rf, mv) * 0.5 + self.ls * mvd_bits(mv, (b.mv.0 as i32, b.mv.1 as i32))
         };
-        let mut best = (cost(b, &mut buf), b);
+        let mut best = (cost(b), b);
         for st in [4, 2, 1] {
             for _ in 0..3 {
                 let c = best.1;
                 for d in [(-st, 0), (st, 0), (0, -st), (0, st)] {
                     let s = Src { mv: ((c.mv.0 + d.0).clamp(-4096, 4092), (c.mv.1 + d.1).clamp(-4096, 4092)), ..b };
-                    let j = cost(s, &mut buf);
+                    let j = cost(s);
                     if j < best.0 {
                         best = (j, s);
                     }
@@ -409,6 +409,35 @@ impl Ctx<'_> {
         let (cw, cm) = &self.cm[rf];
         v.extend(cm.get(n.y / CB * cw + n.x / CB).map(|&a| t(a)));
         v
+    }
+
+    /// (x, y) から始まる 64x64 の、動きだけで決めた分割。8x8 ごとの (葉の log2, 予測)。
+    pub fn guide(&self, x: usize, y: usize) -> Vec<(u8, Src)> {
+        let mut st = State { y0: y, s: self.w / 8, mv: vec![(0, 0); 8 * (self.w / 8)], pred: (0, 0), buf: vec![] };
+        let mut o = vec![(3u8, Src::default()); 64];
+        fn walk(n: &Node, p: &PNode, x: usize, y: usize, o: &mut [(u8, Src)]) {
+            match p {
+                PNode::Leaf(p) => {
+                    for j in 0..n.h() / 8 {
+                        for i in 0..n.w() / 8 {
+                            o[((n.y - y) / 8 + j) * 8 + (n.x - x) / 8 + i] = (n.lw as u8, p.src);
+                        }
+                    }
+                }
+                PNode::Quad(v) => {
+                    for (c, p) in n.children(Split::Quad).iter().zip(v) {
+                        if let Some(p) = p {
+                            walk(c, p, x, y, o);
+                        }
+                    }
+                }
+            }
+        }
+        let n = Node { x, y, lw: 6, lh: 6, bt: 0 };
+        if let Some((_, p)) = self.plan(&n, &mut st) {
+            walk(&n, &p, x, y, &mut o);
+        }
+        o
     }
 
     /// 分割と動きの決定 (下から上へまとめる)。

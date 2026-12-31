@@ -198,7 +198,7 @@ fn decide_full(org: &Frame, refs: &[Arc<RefFrame>], cfg: &Config, qp: i32, enc: 
     let mut trees = vec![];
     for n in sbs(w, h, SB) {
         let snap = Frozen::new(&enc.m);
-        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), par: cfg.par };
+        let mut s = Search { pic: sp, org, m: &snap, lambda: lambda(cfg, qp), wc: cfg.chroma_weight, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], par: cfg.par };
         let (_, mut t) = s.node(&n, f32::MAX).expect("search always finds a tree");
         sp = s.pic;
         write_tree(enc, &mut un, &sp.fc, &n, &mut t);
@@ -260,7 +260,7 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         }
         let n = Node { x: x - x0, y: y - y0, lw: SB_VIDEO, lh: SB_VIDEO, bt: 0 };
         // 右隣の 64x64 は枠の外と同じ扱いにならないよう、幅は画像全体の端でだけ切る
-        let mut sr = Search { pic, org: &o, m: &t.fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx[k].as_ref(), hint: Default::default() };
+        let mut sr = Search { pic, org: &o, m: &t.fz, lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), par: false, me: cx[k].as_ref(), hint: Default::default(), guide: cx[k].as_ref().map_or(vec![], |c| c.guide(x, y)) };
         let (_, tree) = sr.node(&n, f32::MAX).expect("search always finds a tree");
         let pic = sr.pic;
         let mut g = glob[k].lock().unwrap();
@@ -676,7 +676,7 @@ impl Encoder {
             let mut pic = Pic::new(org.p[0].w, org.p[0].h, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
             let mut trees;
             if intra {
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], par: false };
                 trees = vec![];
                 let _t = section("I frame");
                 for n in sbs(org.p[0].w, org.p[0].h, SB) {
@@ -693,7 +693,7 @@ impl Encoder {
                 let _t = section("intra in P/B");
                 pic.rec = a.rec;
                 trees = a.trees;
-                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), par: false };
+                let mut s = Search { pic, org, m: frozen(), lambda: lam, wc: 1.0, ef: cfg.effort, memo: Default::default(), me: None, hint: Default::default(), guide: vec![], par: false };
                 for (n, t) in sbs(org.p[0].w, org.p[0].h, SB).zip(&mut trees) {
                     s.finish_intra(&n, t);
                 }

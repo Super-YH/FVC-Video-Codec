@@ -82,17 +82,27 @@ fn qb(n: usize) -> u32 {
 
 /// 残差の構文。`q` は係数の位置の順 (kw*kh)。復号時は 0 で初期化して渡す。戻り値は有効バンド数。
 pub fn code<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32]) -> usize {
+    let mut nb = 0;
+    if !s.is_dec() {
+        let last = scan(w, h).pos.iter().rposition(|&p| q[p as usize] != 0);
+        nb = last.map_or(0, bands);
+    }
+    code_nb(s, w, h, rc, q, nb)
+}
+
+/// 走査順で最後の 0 でない係数の番号 -> 有効バンド数
+fn bands(last: usize) -> usize {
+    ENDS.iter().position(|&e| e > last).unwrap() + 1
+}
+
+/// `code` の、有効バンド数 `nb` を呼び出し側が知っている形 (復号時は無視する)。
+fn code_nb<S: Bits>(s: &mut S, w: usize, h: usize, rc: &ResCtx, q: &mut [i32], nb: usize) -> usize {
     let sc = scan(w, h);
     let (lw, lh) = (lg(w), lg(h));
     let sz = ((lw + lh) / 2 - 2).min(6) as u32; // 0..6
     let ch = rc.chroma as u32;
     let shape = if lw > lh { 1 } else { (lw < lh) as u32 * 2 };
     let dec = s.is_dec();
-    let mut nb = 0usize;
-    if !dec {
-        let last = sc.pos.iter().rposition(|&p| q[p as usize] != 0);
-        nb = last.map_or(0, |l| ENDS.iter().position(|&e| e > l).unwrap() + 1);
-    }
     let start = |b: usize| if b == 0 { 0 } else { ENDS[b - 1] };
     let end = |b: usize| ENDS[b].min(sc.pos.len());
     let cd = rc.cls as u32;
@@ -369,12 +379,13 @@ pub fn quantize_quick(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st
     let zero = zero_bits(m, w, h, rc);
     let jz = e0 + lambda * zero;
     let mut best: Option<(f32, f32, f32, usize, Vec<i32>)> = None;
-    for pass in 0..3 {
+    for pass in 0..2 {
         if nz.is_empty() {
             break;
         }
         pr.log.clear();
-        let nb = code(&mut pr, w, h, rc, &mut q);
+        let nb = bands(nz.last().unwrap().0 as usize);
+        code_nb(&mut pr, w, h, rc, &mut q, nb);
         // 記録をバンドと係数に割り当てる
         let log = &pr.log;
         let mut k = 0;
@@ -450,7 +461,7 @@ pub fn quantize_quick(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st
         if best.as_ref().is_none_or(|a| j < a.0) {
             best = Some((j, full, dist, nb, q.clone()));
         }
-        if pass == 2 {
+        if pass == 1 {
             break;
         }
         let lim = if cut.1 == 0 { 0 } else { ENDS[cut.1 - 1] };
@@ -483,7 +494,7 @@ pub fn quantize_quick(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st
 /// 係数がすべて 0 のときの符号量。
 fn zero_bits(m: &Frozen, w: usize, h: usize, rc: &ResCtx) -> f32 {
     let mut s = Cost { m, c: 0.0 };
-    code(&mut s, w, h, rc, &mut [0i32; 1024][..w.min(KEEP) * h.min(KEEP)]);
+    code_nb(&mut s, w, h, rc, &mut [], 0);
     s.c
 }
 
