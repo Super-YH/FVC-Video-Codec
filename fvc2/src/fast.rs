@@ -1,7 +1,7 @@
 //! 動画用の高速な符号化経路。
 //! 動きは「粗い画像での推定 → 整数画素の降下 → 放物線の頂点 (閉形式)」で求め、
 //! インターブロックの予測・変換・復元は 64 画素の行ごとに並列に行う。
-use crate::block::{kn, mix, Tree};
+use crate::block::{mix, Tree};
 use crate::codec::RefFrame;
 use crate::filter;
 use crate::frame::{Frame, Plane, MAXV};
@@ -392,7 +392,7 @@ impl Ctx<'_> {
         let mut best = None;
         // 1 次の変形から始め、落ち着いたら遠近の項を加える
         let mut np = 6;
-        for _ in 0..kn(2, 8.0) as usize {
+        for _ in 0..8 {
             let sigma = 2.0 * e / (w * h) as f32 + 4.0;
             let mut a = [[0f32; 8]; 8];
             let mut b = [0f32; 8];
@@ -436,7 +436,7 @@ impl Ctx<'_> {
                     continue;
                 }
             }
-            if np == 8 || w.max(h) < kn(3, 16.0) as usize || best.is_none() {
+            if np == 8 || w.max(h) < 16 || best.is_none() {
                 break;
             }
             np = 8;
@@ -1184,7 +1184,7 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
             .map(|(p, f)| {
                 s.spawn(move || {
                     let r = predict::RefPic::new(f);
-                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: vec![], mdist: 0 })
+                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), mdist: 0 })
                 })
             })
             .collect();

@@ -233,6 +233,8 @@ pub struct Effort {
     pub ktx: usize,
     /// 空間の平面としての変形を推定する候補の数 (動画)
     pub warp: usize,
+    /// 3 枚目以降の参照フレームも調べる (動画)
+    pub far: bool,
 }
 
 pub struct Search<'a, 'b> {
@@ -756,15 +758,15 @@ impl Search<'_, '_> {
         // 周囲の予測の継承と、動き推定の出発点
         let (x, y) = (n.x as i32, n.y as i32);
         let nref = self.pic.fc.nref;
-        let mut start: [Vec<(i32, i32)>; 2] = [vec![], vec![]];
-        for (i, (a, b)) in [(x - 1, y + h as i32 - 1), (x + w as i32 - 1, y - 1), (x + w as i32, y - 1), (x - 1, y - 1)].into_iter().enumerate() {
+        let mut start: [Vec<(i32, i32)>; 4] = Default::default();
+        for (a, b) in [(x - 1, y + h as i32 - 1), (x + w as i32 - 1, y - 1), (x + w as i32, y - 1), (x - 1, y - 1)] {
             let Some(u) = self.pic.un.near(a, b, n).filter(|u| u.mode == MODE_INTER) else { continue };
             for s in u.src[..1 + (u.blend > 0) as usize].iter().filter(|s| s.mode == MODE_INTER) {
                 start[s.rf as usize].push((s.mv.0 as i32, s.mv.1 as i32));
             }
-            if i < 2 {
-                add(self, if u.blend > 0 { u.src } else { [u.src[0], none] }, u.blend, &mut res, &mut cand);
-            }
+        }
+        for u in self.pic.un.merges(n, nref) {
+            add(self, if u.blend > 0 { u.src } else { [u.src[0], none] }, u.blend, &mut res, &mut cand);
         }
         let st = self.pic.step(0);
         let sf = st as f32 / 16.0;
@@ -797,7 +799,7 @@ impl Search<'_, '_> {
             }
         }
         let mut one: [Option<(f32, Src)>; 2] = [None, None];
-        for rf in 0..nref {
+        for rf in 0..nref.min(2) {
             let mut c = std::mem::take(&mut start[rf]);
             let pred = c.first().copied().unwrap_or((0, 0));
             c.extend(me.starts(&abs, rf));
@@ -831,7 +833,30 @@ impl Search<'_, '_> {
                 }
             }
         }
-        let bj = cand.iter().map(|c| c.j).fold(f32::MAX, f32::min);
+        let mut bj = cand.iter().map(|c| c.j).fold(f32::MAX, f32::min);
+        // 誤差が大きければ、遠い参照フレームも調べる (隠れていた部分など)
+        if nref > 2 && self.ef.far && bj > (w * h) as f32 * me.quiet * 1.5 {
+            let near = one.iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0)).map(|o| o.1);
+            for rf in 2..nref {
+                let mut c = std::mem::take(&mut start[rf]);
+                let d = self.pic.un.dist;
+                for (_, s) in one.iter().flatten() {
+                    let k = d[s.rf as usize];
+                    if k != 0 {
+                        c.push(((s.mv.0 as i32 * d[rf] / k).clamp(-4096, 4092), (s.mv.1 as i32 * d[rf] / k).clamp(-4096, 4092)));
+                    }
+                }
+                let pred = c.first().copied().unwrap_or((0, 0));
+                c.push((0, 0));
+                let s = me.search(&abs, rf as u8, &c, pred).src;
+                let j = add(self, [s, none], 0, &mut res, &mut cand);
+                if let Some(o) = near.filter(|_| j < bj * 1.3) {
+                    let s = me.refine_bi(&abs, o, s);
+                    add(self, [o, s], 1, &mut res, &mut cand);
+                }
+            }
+            bj = cand.iter().map(|c| c.j).fold(f32::MAX, f32::min);
+        }
         // 誤差が大きいときだけイントラも候補にする
         if bj > (w * h) as f32 * me.quiet * 2.0 && n.lw <= 6 && n.lh <= 6 {
             let bd = self.pic.border(0, n);
@@ -842,7 +867,7 @@ impl Search<'_, '_> {
         }
         cand.sort_by(|a, b| a.j.total_cmp(&b.j));
         // 誤差の残るブロックは、上位の動きから空間の平面としての変形を推定する
-        if warp_ok(n) && cand[0].j > (w * h) as f32 * me.quiet * kn(0, 0.5) {
+        if warp_ok(n) && cand[0].j > (w * h) as f32 * me.quiet * 0.5 {
             let top: Vec<([Src; 2], u8)> = cand.iter().filter(|c| c.src[0].mode == MODE_INTER && c.blend < 2 && (c.blend == 0 || c.src[1].mode == MODE_INTER)).take(self.ef.warp).map(|c| (c.src, c.blend)).collect();
             for (src, blend) in top {
                 // 継承した変形も、送れる値に直してから始める
@@ -1007,7 +1032,7 @@ impl Search<'_, '_> {
         let mut simple = false;
         // 動きだけの速い見積もりがこのブロック全体をより細かく分けたなら、葉としては評価しない
         let mut dive = !self.guide.is_empty() && !forced && n.lw > 3 && n.lh > 3;
-        let far = self.ef.warp > 0 && kn(1, 1.0) > 0.0;
+        let far = self.ef.warp > 0;
         let mut same = !self.guide.is_empty() && !forced;
         if same {
             for y in (0..n.h()).step_by(8) {
@@ -1121,10 +1146,4 @@ impl Search<'_, '_> {
         }
         best
     }
-}
-
-pub fn kn(i: usize, d: f32) -> f32 {
-    use std::sync::OnceLock;
-    static K: OnceLock<Vec<f32>> = OnceLock::new();
-    K.get_or_init(|| std::env::var("KN").unwrap_or_default().split(',').map(|v| v.parse().unwrap_or(f32::NAN)).collect()).get(i).copied().filter(|v| !v.is_nan()).unwrap_or(d)
 }

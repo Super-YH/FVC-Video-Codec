@@ -41,11 +41,60 @@ pub struct Units {
     /// 画像全体の中での左上の位置 (8 の倍数)。ブロックの並びの基準を全体に合わせる
     pub ox: usize,
     pub oy: usize,
+    /// 参照フレームまでの時間の距離 (過去が正)
+    pub dist: [i32; 4],
+    /// 参照フレームの動き場 (16x16 ごと、画像全体) と、その動きの時間の距離
+    pub tm: Option<(std::sync::Arc<Vec<(i16, i16)>>, i32)>,
+    pub tw: usize,
 }
 
 impl Units {
     pub fn new(w: usize, h: usize) -> Self {
-        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0 }
+        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; 4], tm: None, tw: 0 }
+    }
+    /// 時間の距離に比例させた動き。
+    fn scale(&self, mv: (i16, i16), from: i32, rf: u8) -> (i16, i16) {
+        let to = self.dist[rf as usize & 3];
+        if from == 0 || from == to {
+            return mv;
+        }
+        let f = |v: i16| (v as i32 * to / from).clamp(-4096, 4092) as i16;
+        (f(mv.0), f(mv.1))
+    }
+    /// n の中心で、参照フレームが持っていた動きを rf までの距離に直したもの。
+    fn temporal(&self, n: &Node, rf: u8) -> Option<(i16, i16)> {
+        let (v, d) = self.tm.as_ref()?;
+        let x = ((n.x + n.w() / 2 + self.ox) / 16).min(self.tw.max(1) - 1);
+        let m = *v.get((n.y + n.h() / 2 + self.oy) / 16 * self.tw + x)?;
+        Some(self.scale(m, *d, rf))
+    }
+    /// 予測をまとめて継承できる候補。左、上、右上、左下、左上、時間方向の順で、重複は除く。
+    pub fn merges(&self, n: &Node, nref: usize) -> Vec<Unit> {
+        let (x, y, w, h) = (n.x as i32, n.y as i32, n.w() as i32, n.h() as i32);
+        let (l, a) = sides(self, n, false);
+        let mut o: Vec<Unit> = vec![];
+        let mut add = |u: Option<Unit>| {
+            if let Some(u) = u.filter(|u| u.mode == MODE_INTER) {
+                if o.iter().all(|p| p.blend != u.blend || p.src[0] != u.src[0] || p.src[1] != u.src[1]) {
+                    o.push(u);
+                }
+            }
+        };
+        add(l);
+        add(a);
+        if self.warp {
+            add(self.near(x + w, y - 1, n));
+            add(self.near(x - 1, y + h, n));
+            add(self.near(x - 1, y - 1, n));
+            if nref > 1 {
+                let t = |rf: u8| Some(Src { mode: MODE_INTER, rf, mv: self.temporal(n, rf)?, ..Src::default() });
+                if let (Some(a), Some(b)) = (t(0), t(1)) {
+                    add(Some(Unit { coded: true, mode: MODE_INTER, src: [a, b], blend: 1, ..Unit::default() }));
+                }
+            }
+            o.truncate(5);
+        }
+        o
     }
     /// 画素 (x, y) を含むブロック u の中心 (この枠の座標)。
     pub fn center(&self, u: &Unit, x: i32, y: i32) -> (i32, i32) {
@@ -284,19 +333,22 @@ pub fn code_pred<S: Bits>(s: &mut S, un: &Units, n: &Node, nref: usize, src: [Sr
     if nref > 0 {
         let c = [kind(ml) | kind(ma) << 3, sq, sz | (l.is_some_and(|u| u.nb[0] > 0) as u32) << 4 | (a.is_some_and(|u| u.nb[0] > 0) as u32) << 5];
         if s.bit(Cls::Inter, &c, 0, (mode == MODE_INTER) as u32) != 0 {
-            // 左か上の予測の継承 (参照元、動き、重みをまとめて)
+            // 周囲の予測の継承 (参照元、動き、重みをまとめて)
             let same = |u: &Unit| u.blend == blend && u.src[0] == src[0] && (blend == 0 || u.src[1] == src[1]);
             let (il, ia) = (l.filter(|u| u.mode == MODE_INTER), a.filter(|u| u.mode == MODE_INTER));
-            let av = il.is_some() as u32 | (ia.is_some() as u32) << 1 | (nref as u32 - 1) << 2;
-            for (i, u) in [il, ia].into_iter().enumerate() {
-                if let Some(u) = u {
-                    if i == 1 && il.is_some_and(|p| p.src == u.src && p.blend == u.blend) {
-                        break;
-                    }
-                    let k = i as u32;
-                    if s.bit(Cls::Inter, &[256 + k + 2 * av + 16 * u.blend.min(1) as u32, 256 + k + 2 * sq + 128 * (nref as u32 - 1), 256 + k + 2 * sz + 32 * u.nb[0].min(3) as u32], 5 + k, same(u) as u32) != 0 {
-                        return (u.src, u.blend);
-                    }
+            let av = il.is_some() as u32 | (ia.is_some() as u32) << 1 | (nref.min(2) as u32 - 1) << 2;
+            let list = un.merges(n, nref);
+            let first = il.is_none() as usize;
+            for (i, u) in list.iter().enumerate() {
+                let k = i as u32 + first as u32;
+                let c = if k < 2 {
+                    [256 + k + 2 * av + 16 * u.blend.min(1) as u32, 256 + k + 2 * sq + 128 * (nref.min(2) as u32 - 1), 256 + k + 2 * sz + 32 * u.nb[0].min(3) as u32]
+                } else {
+                    let k = (k - 2).min(3);
+                    [704 + k + 4 * av + 32 * u.blend.min(1) as u32, 704 + k + 4 * sq, 704 + k + 4 * sz + 64 * (list.len() - i - 1).min(3) as u32]
+                };
+                if s.bit(Cls::Inter, &c, if k < 2 { 5 + k } else { 9 }, same(u) as u32) != 0 {
+                    return (u.src, u.blend);
                 }
             }
             let s0 = code_motion(s, un, n, l, a, nref, src[0], None);
@@ -360,11 +412,18 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
         let c = match first {
             Some(f) => 192 + f.rf as u32,
             None => {
-                let r = |u: Option<&Unit>| u.map_or(3, |u| if u.mode == MODE_INTER { u.src[0].rf as u32 } else { 2 });
+                let r = |u: Option<&Unit>| u.map_or(3, |u| if u.mode == MODE_INTER { u.src[0].rf.min(2) as u32 } else { 2 });
                 128 + r(l) * 4 + r(a)
             }
         };
-        o.rf = s.bit(Cls::Inter, &[c, c, 200], 4, o.rf as u32) as u8;
+        let far = nref > 2 && s.bit(Cls::Inter, &[208 + c - 128, 208 + c - 128, 201], 10, (o.rf >= 2) as u32) != 0;
+        o.rf = if !far {
+            s.bit(Cls::Inter, &[c, c, 200], 4, o.rf as u32 & 1) as u8
+        } else if nref > 3 {
+            2 + s.bit(Cls::Inter, &[202, 202, 202], 11, o.rf as u32 & 1) as u8
+        } else {
+            2
+        };
     } else {
         o.rf = 0;
     }
@@ -374,6 +433,10 @@ fn code_motion<S: Bits>(s: &mut S, un: &Units, n: &Node, l: Option<&Unit>, a: Op
     if let (Some(f), None) = (first, pl) {
         // 同じ参照なら 1 つ目の動き、違う参照なら反対向きを予測値にする
         pl = Some(if f.rf == o.rf { f.mv } else { (f.mv.0.saturating_neg(), f.mv.1.saturating_neg()) });
+    }
+    if un.warp && pl.is_none() && f(a).is_none() {
+        // 同じ参照の動きが周囲になければ、別の参照の動きや時間方向の動きを距離に合わせて使う
+        pl = [l, a].into_iter().flatten().find(|u| u.mode == MODE_INTER).map(|u| un.scale(u.src[0].mv, un.dist[u.src[0].rf as usize & 3], rf)).or_else(|| un.temporal(n, rf));
     }
     code_mv(s, pl, f(a), &mut o.mv);
     if un.warp && warp_ok(n) {

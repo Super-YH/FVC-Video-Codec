@@ -232,7 +232,8 @@ pub fn luma_guided(yb: &[i32], cb: &[i32], yl: &[i32], out: &mut Vec<i32>) {
     }
 }
 
-const LZ: [[i32; 6]; 4] = [[0, 0, 64, 0, 0, 0], [2, -9, 57, 18, -5, 1], [2, -10, 40, 40, -10, 2], [1, -5, 18, 57, -9, 2]];
+/// 輝度の 1/4 画素の補間 (Lanczos 4、和 64)
+const LZ: [[i32; 8]; 4] = [[0, 0, 0, 64, 0, 0, 0, 0], [-1, 4, -10, 57, 18, -6, 2, 0], [-1, 4, -11, 40, 40, -11, 4, -1], [0, 2, -6, 18, 57, -10, 4, -1]];
 /// Keys の 3 次畳み込み (a = -1/2)、1/8 画素、係数の和 128
 const KEYS: [[i32; 4]; 8] = [
     [0, 128, 0, 0],
@@ -562,7 +563,7 @@ pub fn motion(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i3
         if chroma {
             interp(&r.v[o - r.s - 1..], r.s, w, h, &KEYS[fx], &KEYS[fy], 14, t, out)
         } else {
-            interp(&r.v[o - 2 * r.s - 2..], r.s, w, h, &LZ[fx], &LZ[fy], 12, t, out)
+            interp(&r.v[o - 3 * r.s - 3..], r.s, w, h, &LZ[fx], &LZ[fy], 12, t, out)
         }
     })
 }

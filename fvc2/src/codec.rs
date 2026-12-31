@@ -55,7 +55,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, gop: 1, qp_off: [0; 6] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, gop: 1, qp_off: [0; 6] }
     }
 }
 
@@ -102,7 +102,7 @@ pub struct RefFrame {
     /// 以下は符号器だけが使う: 1/4 縮小した原画、半画素画像、動き場、その動き場の参照までの距離
     pub small: Plane,
     pub half: [Vec<i16>; 3],
-    pub mvs: Vec<(i16, i16)>,
+    pub mvs: Arc<Vec<(i16, i16)>>,
     pub mdist: i32,
 }
 
@@ -124,14 +124,23 @@ impl Dpb {
         }
     }
     /// 表示順 poc のフレームの参照: 過去と未来の最も近い 1 枚ずつ。未来がなければ過去の 2 枚。
-    pub fn refs(&self, poc: i32) -> Vec<Arc<RefFrame>> {
+    /// `more`: 続けて、残りの I / P も使う。
+    pub fn refs(&self, poc: i32, more: bool) -> Vec<Arc<RefFrame>> {
         let mut v: Vec<&Arc<RefFrame>> = self.anchors.iter().chain(&self.b).collect();
         v.sort_by_key(|r| ((poc - r.poc).abs(), r.poc));
         let past = v.iter().filter(|r| r.poc < poc);
-        match v.iter().find(|r| r.poc > poc) {
+        let mut o: Vec<Arc<RefFrame>> = match v.iter().find(|r| r.poc > poc) {
             Some(f) => past.take(1).chain([f]).map(|r| (*r).clone()).collect(),
             None => past.take(2).map(|r| (*r).clone()).collect(),
+        };
+        if more {
+            for a in &self.anchors {
+                if o.iter().all(|r| r.poc != a.poc) {
+                    o.push(a.clone());
+                }
+            }
         }
+        o
     }
 }
 
@@ -282,7 +291,7 @@ fn decide_waves(tasks: &[Task], cfg: &Config, fast: fast::FastCfg) -> Vec<Decide
         (pic.ox, pic.oy) = (x0, y0);
         (pic.un.ox, pic.un.oy) = (x0, y0);
         pic.fc.ktx = true;
-        pic.un.warp = true;
+        link(&mut pic.un, t.poc, &t.refs);
         let mut o = Frame::new(x1 - x0, y1 - y0);
         for pl in 0..3 {
             copy_rect(&t.org.p[pl], x0 >> (pl > 0) as usize, y0 >> (pl > 0) as usize, &mut o.p[pl]);
@@ -340,6 +349,21 @@ fn copy_rect(s: &Plane, x: usize, y: usize, d: &mut Plane) {
 }
 
 /// 16x16 ごとの、1 枚目の参照への動き (次のフレームの動き推定の初期値)。
+/// 参照フレームまでの距離と、参照フレームの動き場を結び付ける (動きの予測に使う)。
+fn link(un: &mut Units, poc: i32, refs: &[Arc<RefFrame>]) {
+    un.warp = true;
+    for (d, r) in un.dist.iter_mut().zip(refs) {
+        *d = poc - r.poc;
+    }
+    un.tm = refs.iter().take(2).filter(|r| r.mdist != 0).min_by_key(|r| (poc - r.poc).abs()).map(|r| (r.mvs.clone(), r.mdist));
+    un.tw = r_width(refs);
+}
+
+/// 動き場 (16x16 ごと) の横の数。
+fn r_width(refs: &[Arc<RefFrame>]) -> usize {
+    refs.first().map_or(0, |r| pad8(r.f.p[0].w) / 8).div_ceil(2)
+}
+
 fn motion_field(un: &Units, poc: i32, refs: &[Arc<RefFrame>]) -> Vec<(i16, i16)> {
     let d: Vec<i32> = refs.iter().map(|r| poc - r.poc).collect();
     (0..un.h.div_ceil(2))
@@ -350,7 +374,7 @@ fn motion_field(un: &Units, poc: i32, refs: &[Arc<RefFrame>]) -> Vec<(i16, i16)>
             if s.mode != crate::predict::MODE_INTER {
                 return (0, 0);
             }
-            let f = |v: i16| if s.rf == 0 || d[1] == 0 { v } else { (v as i32 * d[0] / d[1]).clamp(-4000, 4000) as i16 };
+            let f = |v: i16| if s.rf == 0 || d[s.rf as usize] == 0 { v } else { (v as i32 * d[0] / d[s.rf as usize]).clamp(-4000, 4000) as i16 };
             (f(s.mv.0), f(s.mv.1))
         })
         .collect()
@@ -449,6 +473,7 @@ struct Ready {
     rec: Arc<RefFrame>,
     trees: Vec<Tree>,
     fc: FrameCtx,
+    refs: Vec<Arc<RefFrame>>,
 }
 
 /// 解析を待つ GOP (最後が I / P)。
@@ -644,7 +669,9 @@ impl Encoder {
                 e.trace = record.then(Trace::default);
                 let (w, h) = (r.rec.f.p[0].w, r.rec.f.p[0].h);
                 let mut un = Units::new(w, h);
-                un.warp = r.fc.ktx;
+                if r.fc.ktx {
+                    link(&mut un, r.poc, &r.refs);
+                }
                 let mut dq = 0;
                 for (n, t) in sbs(w, h, SB_VIDEO).zip(&mut r.trees) {
                     write_tree(&mut e, &mut un, &r.fc, &mut dq, &n, t);
@@ -693,12 +720,12 @@ impl Encoder {
         for ((&(f, base, depth, refd), cl), dq) in set.iter().zip(&clean).zip(dqs) {
             let (poc, org) = (f.0, &f.1);
             let intra = depth == 0 && self.is_intra(poc);
-            let refs = if intra { vec![] } else { self.dpb.refs(poc) };
+            let refs = if intra { vec![] } else { self.dpb.refs(poc, true) };
             if !intra && is_copy(org, &refs[0].f, cfg.qp) {
                 let head = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..cfg.clone() }, 0, refd, poc - base);
                 let s = &refs[0];
-                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: vec![], mdist: 0 });
-                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false } }));
+                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0 });
+                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false }, refs: vec![] }));
                 continue;
             }
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
@@ -736,7 +763,7 @@ impl Encoder {
     /// 1 枚を符号化する。`refd`: 他のフレームから参照される。
     fn picture(&mut self, org: &Frame, poc: i32, base: i32, depth: usize, refd: bool) {
         let intra = depth == 0 && self.is_intra(poc);
-        let refs = if intra { vec![] } else { self.dpb.refs(poc) };
+        let refs = if intra { vec![] } else { self.dpb.refs(poc, false) };
         let dpoc = poc - base;
         let copy = !intra && {
             let _t = section("copy test");
@@ -748,7 +775,7 @@ impl Encoder {
             put_uv(&mut data, h.len());
             data.extend(h);
             let s = &refs[0];
-            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: vec![], mdist: 0 });
+            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0 });
             if refd {
                 self.dpb.push(rec.clone(), depth == 0);
             }
@@ -768,7 +795,7 @@ impl Encoder {
             let _t = section("downscale");
             fast::small(&org.p[0])
         };
-        let (mut mvs, mut mdist) = (vec![], 0);
+        let (mut mvs, mut mdist) = (Arc::default(), 0);
         if let Some(fast) = cfg.fast {
             let lam = lambda(&cfg, qp);
             let mut pic = Pic::new(org.p[0].w, org.p[0].h, qp, cqp, refs.iter().map(|r| &r.r).collect(), false);
@@ -785,7 +812,7 @@ impl Encoder {
             } else {
                 let _t = section("analyze");
                 let a = fast::analyze(&fast::prepare(org, &small, poc, &refs, qp, cqp, lam, fast, frozen()));
-                mvs = a.mvs;
+                mvs = Arc::new(a.mvs);
                 mdist = poc - refs[0].poc;
                 drop(_t);
                 let _t = section("intra in P/B");
@@ -856,13 +883,13 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     let cqp = (t.qp + cfg.cqp_off).clamp(0, 127);
     let (rec, filt, extra) = filtered(d.rec, &d.un, t.org, t.qp, cqp, cfg);
     let nref = t.refs.len();
-    let (mvs, mdist) = if nref > 0 { (motion_field(&d.un, t.poc, &t.refs), t.poc - t.refs[0].poc) } else { (vec![], 0) };
+    let (mvs, mdist) = if nref > 0 { (Arc::new(motion_field(&d.un, t.poc, &t.refs)), t.poc - t.refs[0].poc) } else { (Arc::default(), 0) };
     let mut head = frame_header(t.ty, t.qp, &Config { dirtx: false, ..cfg.clone() }, filt, t.refd, t.poc - t.base);
     head[0] |= 1 << 7; // 最上位ブロックは 64x64
     head.extend(extra);
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
-    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true } }
+    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true }, refs: t.refs }
 }
 
 /// ループフィルターを掛ける。戻り値は (画像, 種類, 送る係数)。種類は 0 なし, 1 学習済み, 2 デブロック, 3 デブロックと線形フィルター。
@@ -1016,17 +1043,19 @@ impl<'a> Decoder<'a> {
         if poc < 0 || (hd.ty == FrameType::B && anchor) {
             return Err("corrupt display order".into());
         }
-        let refs = if intra { vec![] } else { self.dpb.refs(poc) };
+        let refs = if intra { vec![] } else { self.dpb.refs(poc, hd.sb == SB_VIDEO) };
         if refs.is_empty() && !intra {
             return Err("missing reference frame".into());
         }
         let rf = if hd.ty == FrameType::Copy {
-            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: vec![], mdist: 0 }
+            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), mdist: 0 }
         } else {
             let (w, h) = (pad8(self.w), pad8(self.h));
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             pic.fc.ktx = hd.sb == SB_VIDEO;
-            pic.un.warp = pic.fc.ktx;
+            if pic.fc.ktx {
+                link(&mut pic.un, poc, &refs);
+            }
             let m = if intra { None } else { self.model.take() };
             let prior = if hd.sb == SB_VIDEO { Model::pretrained_video } else { Model::pretrained };
             let mut s = Dec::new(m.unwrap_or_else(prior), &b[hd.len..]);
@@ -1034,9 +1063,10 @@ impl<'a> Decoder<'a> {
                 read_tree(&mut s, &mut pic, &n)?;
             }
             let Pic { rec, un, .. } = pic;
+            let (mvs, mdist) = if un.warp && !intra { (Arc::new(motion_field(&un, poc, &refs)), poc - refs[0].poc) } else { (Arc::default(), 0) };
             self.model = Some(s.m);
             let f = fast::apply_filter(hd.filt, rec, &un, hd.qp, hd.cqp, &hd.taps).ok_or("unsupported filter")?;
-            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs: vec![], mdist: 0 }
+            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist }
         };
         let rf = Arc::new(rf);
         if hd.refd {
@@ -1072,7 +1102,7 @@ pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
         (o, c.rec.f.resized(w, h), qp, c.stat)
     };
     let mut light = cfg.clone();
-    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0 };
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false };
     light.filter = 0;
     let (mut lo, mut hi) = (0, 127);
     while lo < hi {
