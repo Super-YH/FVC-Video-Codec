@@ -50,7 +50,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, gop: 1, qp_off: [0; 4] }
+        Config { qp: 48, cqp_off: 4, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, gop: 1, qp_off: [0; 4] }
     }
 }
 
@@ -767,7 +767,7 @@ pub fn encode_still_target(f: &Frame, cfg: &Config, target: usize) -> Still {
         (o, c.rec.f.resized(w, h), qp, c.stat)
     };
     let mut light = cfg.clone();
-    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0 };
+    light.effort = Effort { modes: 2, bt: 0, tx: 0, blend: 0, fast: false, bi: 0, quick: false };
     light.filter = 0;
     let (mut lo, mut hi) = (0, 127);
     while lo < hi {

@@ -330,6 +330,189 @@ pub fn quantize(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32,
     Quantized { q, bits: b, dist: d, nb }
 }
 
+/// 符号量を数えながら、各ビットの (種類, 送った値の量, 反対の値の量) を残す。
+struct Probe<'a> {
+    m: &'a Frozen,
+    log: Vec<(Cls, f32, f32)>,
+}
+
+impl Bits for Probe<'_> {
+    #[inline]
+    fn bit(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> u32 {
+        let c = self.m.pair(cls, ctx, sel);
+        self.log.push((cls, c[v as usize & 1], c[(v & 1) as usize ^ 1]));
+        v
+    }
+}
+
+/// 1 回の符号量計算から全係数の「1 減らす」得失をまとめて求める、速い RD 最適化量子化。
+pub fn quantize_quick(m: &Frozen, w: usize, h: usize, rc: &ResCtx, c: &[f32], st: i32, lambda: f32) -> Quantized {
+    let sc = scan(w, h);
+    let one = 1.0 / (1 << CQ) as f32;
+    let inv = 1.0 / (st as f32 * one);
+    let deq = |q: i32| dequant(q, st) as f32 * one;
+    let e0: f32 = energy(c);
+    let mut q = vec![0i32; c.len()];
+    // (走査の番号, 位置)
+    let mut nz: Vec<(u16, u16)> = Vec::new();
+    if peak(c) * inv + 0.38 >= 1.0 {
+        for (i, &p) in sc.pos.iter().enumerate() {
+            let x = c[p as usize];
+            let a = (x.abs() * inv + 0.38) as i32;
+            if a != 0 {
+                q[p as usize] = if x < 0.0 { -a } else { a };
+                nz.push((i as u16, p));
+            }
+        }
+    }
+    let mut pr = Probe { m, log: Vec::with_capacity(256) };
+    let zero = zero_bits(m, w, h, rc);
+    let jz = e0 + lambda * zero;
+    let mut best: Option<(f32, f32, f32, usize, Vec<i32>)> = None;
+    for pass in 0..3 {
+        if nz.is_empty() {
+            break;
+        }
+        pr.log.clear();
+        let nb = code(&mut pr, w, h, rc, &mut q);
+        // 記録をバンドと係数に割り当てる
+        let log = &pr.log;
+        let mut k = 0;
+        while k < log.len() && log[k].0 as usize == Cls::Bands as usize {
+            k += 1;
+        }
+        let mut bb = 0.0; // バンド数の符号の累計
+        let mut acc = 0.0; // バンドの中身の累計
+        let mut dist = e0;
+        let mut cut = (jz, 0usize);
+        let mut z = 0; // nz の番号
+        let mut drop: Vec<usize> = vec![];
+        let mut full = 0.0;
+        for b in 0..nb {
+            bb += log[b].1;
+            let (s0, en) = (if b == 0 { 0 } else { ENDS[b - 1] }, ENDS[b].min(sc.pos.len()));
+            let k0 = k;
+            while k < log.len() && log[k].0 as usize == Cls::K as usize {
+                acc += log[k].1;
+                k += 1;
+            }
+            let kbits: f32 = log[k0..k].iter().map(|l| l.1).sum();
+            let z1 = z + nz[z..].iter().take_while(|a| (a.0 as usize) < en).count();
+            let kk: i32 = nz[z..z1].iter().map(|a| q[a.1 as usize].abs()).sum();
+            let kstep = kbits / (kk + 1) as f32;
+            let mut i = s0;
+            while z < z1 {
+                let (t, p) = (nz[z].0 as usize, nz[z].1 as usize);
+                // 手前の 0
+                while i < t {
+                    acc += log[k].1;
+                    k += 1;
+                    i += 1;
+                }
+                let mut gain = kstep;
+                if i + 1 < en {
+                    acc += log[k].1;
+                    if q[p].abs() == 1 {
+                        gain += log[k].1 - log[k].2;
+                    }
+                    k += 1;
+                    while log[k].0 as usize == Cls::Mag as usize {
+                        acc += log[k].1;
+                        if q[p].abs() > 1 {
+                            gain += log[k].1 * 0.5;
+                        }
+                        k += 1;
+                    }
+                }
+                acc += log[k].1;
+                if q[p].abs() == 1 {
+                    gain += log[k].1;
+                }
+                k += 1;
+                i += 1;
+                let (x, o) = (c[p].abs(), q[p].abs());
+                let (d0, d1) = ((x - deq(o)).powi(2), (x - deq(o - 1)).powi(2));
+                dist += d0 - x * x;
+                if d1 - d0 < lambda * gain {
+                    drop.push(z);
+                }
+                z += 1;
+            }
+            let stop = if b + 1 < nb { log[b + 1].2 } else if nb < sc.nbands { log[nb].1 } else { 0.0 };
+            full = bb + stop + acc;
+            let j = dist + lambda * full;
+            // 途中で切ったときの値は、最後のバンドの K の文脈の違いを無視した近似
+            if j < cut.0 {
+                cut = (j, b + 1);
+            }
+        }
+        let j = dist + lambda * full;
+        if best.as_ref().is_none_or(|a| j < a.0) {
+            best = Some((j, full, dist, nb, q.clone()));
+        }
+        if pass == 2 {
+            break;
+        }
+        let lim = if cut.1 == 0 { 0 } else { ENDS[cut.1 - 1] };
+        let mut ch = false;
+        for z in drop {
+            let p = nz[z].1 as usize;
+            q[p] -= q[p].signum();
+            ch = true;
+        }
+        for a in &nz {
+            if a.0 as usize >= lim && q[a.1 as usize] != 0 {
+                q[a.1 as usize] = 0;
+                ch = true;
+            }
+        }
+        if !ch {
+            break;
+        }
+        nz.retain(|a| q[a.1 as usize] != 0);
+    }
+    match best {
+        Some((j, bits, dist, nb, q)) if j < jz => Quantized { q, bits, dist, nb },
+        _ => {
+            q.fill(0);
+            Quantized { q, bits: zero, dist: e0, nb: 0 }
+        }
+    }
+}
+
+/// 係数がすべて 0 のときの符号量。
+fn zero_bits(m: &Frozen, w: usize, h: usize, rc: &ResCtx) -> f32 {
+    let mut s = Cost { m, c: 0.0 };
+    code(&mut s, w, h, rc, &mut [0i32; 1024][..w.min(KEEP) * h.min(KEEP)]);
+    s.c
+}
+
+crate::predict::simd! {
+/// 2 乗和
+pub fn energy(c: &[f32]) -> f32 {
+    let mut a = [0f32; 8];
+    for r in c.chunks_exact(8) {
+        for i in 0..8 {
+            a[i] += r[i] * r[i];
+        }
+    }
+    a.iter().sum::<f32>() + c.chunks_exact(8).remainder().iter().map(|x| x * x).sum::<f32>()
+}
+}
+
+crate::predict::simd! {
+/// 絶対値の最大
+pub fn peak(c: &[f32]) -> f32 {
+    let mut a = [0f32; 8];
+    for r in c.chunks_exact(8) {
+        for i in 0..8 {
+            a[i] = a[i].max(r[i].abs());
+        }
+    }
+    c.chunks_exact(8).remainder().iter().chain(&a).fold(0.0, |m, x| m.max(x.abs()))
+}
+}
+
 /// 量子化せずに見積もる RD コスト (変換の向きの順位付け用)。
 pub fn proxy(c: &[f32], st: i32, lambda: f32) -> f32 {
     let sf = st as f32 / (1 << CQ) as f32;

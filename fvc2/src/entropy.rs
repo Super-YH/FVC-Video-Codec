@@ -409,14 +409,19 @@ impl Frozen {
         }
     }
     #[inline]
-    fn cost(&self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> f32 {
+    pub fn cost(&self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> f32 {
+        self.pair(cls, ctx, sel)[(v & 1) as usize]
+    }
+    /// 値 0 と値 1 の符号量。
+    #[inline]
+    pub fn pair(&self, cls: Cls, ctx: &[u32], sel: u32) -> [f32; 2] {
         let (b, wb) = &self.base[cls as usize];
         let w = &self.w[wb + sel as usize * MAX_IN..][..MAX_IN];
         let mut s = 0i64;
         for ((&c, b), w) in ctx.iter().zip(b).zip(w) {
             s += self.sv[b + c as usize] as i64 * *w as i64;
         }
-        self.bits[(((s >> 24) as i32).clamp(-2047, 2047) + 2048) as usize & 4095][(v & 1) as usize]
+        self.bits[(((s >> 24) as i32).clamp(-2047, 2047) + 2048) as usize & 4095]
     }
 }
 

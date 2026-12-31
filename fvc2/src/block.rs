@@ -157,6 +157,8 @@ pub struct Effort {
     pub fast: bool,
     /// 2 枚の動きを交互に取り直す回数 (動画)
     pub bi: usize,
+    /// 符号量の計算を 2〜3 回で済ませる RD 量子化を使う
+    pub quick: bool,
 }
 
 pub struct Search<'a, 'b> {
@@ -182,6 +184,11 @@ pub struct Saved {
 }
 
 impl Search<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
+    fn quant(&self, w: usize, h: usize, rc: &residual::ResCtx, c: &[f32], st: i32, lam: f32) -> residual::Quantized {
+        if self.ef.quick { residual::quantize_quick(self.m, w, h, rc, c, st, lam) } else { quantize(self.m, w, h, rc, c, st, lam) }
+    }
+
     fn rect(&self, n: &Node, pl: usize) -> (usize, usize, usize, usize) {
         let s = (pl > 0) as usize;
         let p = &self.pic.rec.p[pl];
@@ -451,7 +458,7 @@ impl Search<'_, '_> {
                 transform::forward(tx, w, h, &res, &mut c);
                 let ec: f32 = c.iter().map(|x| x * x).sum();
                 let rc = res_ctx(&self.pic.un, n, 0, mode, tx as u8, 0);
-                let q = quantize(self.m, w, h, &rc, &c, st, lam);
+                let q = self.quant(w, h, &rc, &c, st, lam);
                 let mut s = Cost { m: self.m, c: mb + q.bits };
                 if self.pic.fc.dirtx && tx_allowed(n) {
                     code_tx(&mut s, n, mode, tx as u8);
@@ -480,7 +487,7 @@ impl Search<'_, '_> {
                 transform::forward(0, w / 2, h / 2, &res, &mut c);
                 let ec: f32 = c.iter().map(|x| x * x).sum();
                 let rc = res_ctx(&self.pic.un, n, pl, lf.src[0].mode, 0, other);
-                let q = quantize(self.m, w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / self.wc);
+                let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam / self.wc);
                 jc += self.wc * ((e - ec).max(0.0) + q.dist) + lam * q.bits;
                 other = if pl == 1 { q.nb as u8 + 1 } else { 0 };
                 qs.push(q);
@@ -692,7 +699,7 @@ impl Search<'_, '_> {
             transform::forward(0, w, h, &res, &mut c);
             let ec: f32 = c.iter().map(|x| x * x).sum();
             let rc = res_ctx(&self.pic.un, n, 0, mode, 0, 0);
-            let q = quantize(self.m, w, h, &rc, &c, st, lam);
+            let q = self.quant(w, h, &rc, &c, st, lam);
             let j = (e - ec).max(0.0) + q.dist + lam * (cd.bits + q.bits);
             if best.as_ref().is_none_or(|b| j < b.0) {
                 best = Some((j, Leaf { src: cd.src, blend: cd.blend, nb: [q.nb as u8, 0, 0], q: [q.q, vec![], vec![]], ..Leaf::default() }, ci));
@@ -721,7 +728,7 @@ impl Search<'_, '_> {
             transform::forward(0, w / 2, h / 2, &res, &mut c);
             let ec: f32 = c.iter().map(|x| x * x).sum();
             let rc = res_ctx(&self.pic.un, n, pl, mode, 0, other);
-            let q = quantize(self.m, w / 2, h / 2, &rc, &c, self.pic.step(pl), lam);
+            let q = self.quant(w / 2, h / 2, &rc, &c, self.pic.step(pl), lam);
             j += (e - ec).max(0.0) + q.dist + lam * q.bits;
             other = if pl == 1 { q.nb as u8 + 1 } else { 0 };
             lf.nb[pl] = q.nb as u8;
