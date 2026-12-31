@@ -1,5 +1,5 @@
 //! エントロピー系: コンテキスト混合 (CM) が各ビットの確率を予測し、最終段は 2 値 rANS だけで符号化する。
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// 構文要素の種類。`CLASSES` と同じ順。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +109,9 @@ fn tab() -> &'static Tab {
     })
 }
 
+/// 混合の重みを分けるフレームの種類の数
+const KINDS: usize = 3;
+
 /// 適応する確率モデル一式。符号器と復号器で同じ順に更新する。
 #[derive(Clone)]
 pub struct Model {
@@ -117,7 +120,10 @@ pub struct Model {
     w: Vec<i32>,
     base: Vec<([usize; MAX_IN], usize)>,
     pub limit: u8,
+    /// 混合の重みの学習率 (1/4)
     pub lr: i32,
+    /// フレームの種類 (0: I / P、1: 参照される B、2: ほかの B)。混合の重みを使い分ける
+    pub kind: usize,
     /// 付随情報のモデル
     pub side: crate::ppm::Ppm,
 }
@@ -135,14 +141,14 @@ impl Model {
                 np += s;
             }
             base.push((b, nw));
-            nw += sel * MAX_IN;
-            for _ in 0..*sel {
+            nw += sel * MAX_IN * KINDS;
+            for _ in 0..*sel * KINDS {
                 for i in 0..MAX_IN {
                     w.push(if i < ctx.len() { (65536.0 * 1.2 / ctx.len() as f32) as i32 } else { 0 });
                 }
             }
         }
-        Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 6, side: Default::default() }
+        Model { p: vec![32768; np], n: vec![0; np], w, base, limit: 255, lr: 24, kind: 0, side: Default::default() }
     }
 
     /// 組み込みの事前学習済み状態 (静止画用)。
@@ -169,14 +175,22 @@ impl Model {
                 m.load(b);
             }
         }
-        m.set_runtime();
+        if env == "FVC2_VPRIOR" { m.set_video() } else { m.set_runtime() }
         m
+    }
+
+    /// 動画: 1 つの動画の中で多くの観測が続くので、確率も重みもゆっくり適応させる。
+    pub fn set_video(&mut self) {
+        let k: Vec<i32> = std::env::var("KN").map_or(vec![], |v| v.split(',').filter_map(|v| v.parse().ok()).collect());
+        self.limit = 250;
+        self.lr = k.first().copied().unwrap_or(4);
+        self.n.iter_mut().for_each(|n| *n = (*n).min(80));
     }
 
     /// 事前学習の観測数を頭打ちにして、実行時にも画像へ適応できるようにする。
     pub fn set_runtime(&mut self) {
         self.limit = 60;
-        self.lr = 2;
+        self.lr = 8;
         for n in &mut self.n {
             *n = (*n).min(40);
         }
@@ -185,7 +199,7 @@ impl Model {
     pub fn save(&self) -> Vec<u8> {
         let mut o = vec![];
         o.extend((self.p.len() as u32).to_le_bytes());
-        o.extend((self.w.len() as u32).to_le_bytes());
+        o.extend((self.w.len() as u32 | 1 << 31).to_le_bytes());
         // 観測のない項目は連長でまとめる
         let mut i = 0;
         while i < self.p.len() {
@@ -223,8 +237,10 @@ impl Model {
     fn try_load(&mut self, b: &[u8]) -> Option<()> {
         // 構文要素が後から増えた場合は、先頭部分だけを読む
         let u = |k: usize| Some(u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?) as usize);
-        let (np, nw) = (u(0)?, u(4)?);
-        if np > self.p.len() || nw > self.w.len() {
+        let (np, nw) = (u(0)?, u(4)? & 0x7fff_ffff);
+        // 印がなければ、重みがフレームの種類で分かれていない古い形
+        let dup = if u(4)? >> 31 == 0 { KINDS } else { 1 };
+        if np > self.p.len() || nw * dup > self.w.len() {
             return None;
         }
         let (mut i, mut k) = (0usize, 8usize);
@@ -243,9 +259,12 @@ impl Model {
                 i += 1;
             }
         }
-        for w in &mut self.w[..nw] {
+        for i in 0..nw {
             let v = i32::from_le_bytes([0, *b.get(k)?, *b.get(k + 1)?, *b.get(k + 2)?]) >> 8;
-            *w = v << 4;
+            for d in 0..dup {
+                let j = if dup > 1 { (i / MAX_IN * dup + d) * MAX_IN + i % MAX_IN } else { i };
+                self.w[j] = v << 4;
+            }
             k += 3;
         }
         Some(())
@@ -255,7 +274,7 @@ impl Model {
     fn eval(&self, cls: Cls, ctx: &[u32], sel: u32, st: &mut [i32; MAX_IN]) -> (usize, u32) {
         let t = tab();
         let (b, wb) = &self.base[cls as usize];
-        let wi = wb + sel as usize * MAX_IN;
+        let wi = wb + (sel as usize * KINDS + self.kind) * MAX_IN;
         let mut s = 0i64;
         for (i, &c) in ctx.iter().enumerate() {
             debug_assert!((c as usize) < CLASSES[cls as usize].0[i], "{cls:?} ctx {i} = {c}");
@@ -282,7 +301,7 @@ impl Model {
         let b = self.base[cls as usize].0;
         for (i, &c) in ctx.iter().enumerate() {
             let j = b[i] + c as usize;
-            self.w[wi + i] += ((st[i] as i64 * err as i64 * self.lr as i64) >> 22) as i32;
+            self.w[wi + i] += ((st[i] as i64 * err as i64 * self.lr as i64) >> 24) as i32;
             let q = self.p[j] as i32;
             let n = self.n[j];
             let tgt = if v != 0 { 65535 } else { 0 };
@@ -364,7 +383,7 @@ impl Bits for Enc {
         let (wi, p) = self.m.eval(cls, ctx, sel, &mut st);
         self.syms.push((p as u16, v as u8));
         if let Some(t) = &mut self.trace {
-            t.push(cls, ctx, sel, v);
+            t.push(cls, ctx, sel, v, self.m.kind);
         }
         self.stat[cls as usize] += cost_of(p, v) as f64;
         self.m.update(cls, ctx, wi, &st, p, v);
@@ -438,9 +457,11 @@ fn cost_of(p: u32, v: u32) -> f32 {
 }
 
 /// 探索用に固定したモデル。ロジットを表引き済みにして高速に評価する。
+#[derive(Clone)]
 pub struct Frozen {
-    sv: Vec<i32>,
-    w: Vec<i32>,
+    sv: Arc<Vec<i32>>,
+    w: Arc<Vec<i32>>,
+    kind: usize,
     base: Vec<([usize; MAX_IN], usize)>,
     /// logit + 2048 -> 値 1 / 値 0 のビット数
     bits: Vec<[f32; 2]>,
@@ -450,11 +471,16 @@ impl Frozen {
     pub fn new(m: &Model) -> Self {
         let t = tab();
         Frozen {
-            sv: m.p.iter().zip(&m.n).map(|(&p, &n)| t.stretch[(p >> 4) as usize] as i32 * t.conf[n as usize]).collect(),
-            w: m.w.clone(),
+            kind: m.kind,
+            sv: Arc::new(m.p.iter().zip(&m.n).map(|(&p, &n)| t.stretch[(p >> 4) as usize] as i32 * t.conf[n as usize]).collect()),
+            w: Arc::new(m.w.clone()),
             base: m.base.clone(),
             bits: t.squash.iter().map(|&p| [cost_of(p as u32, 0), cost_of(p as u32, 1)]).collect(),
         }
+    }
+    /// 別の種類のフレーム用。
+    pub fn with_kind(&self, kind: usize) -> Self {
+        Frozen { kind, ..self.clone() }
     }
     #[inline]
     pub fn cost(&self, cls: Cls, ctx: &[u32], sel: u32, v: u32) -> f32 {
@@ -464,7 +490,7 @@ impl Frozen {
     #[inline]
     pub fn pair(&self, cls: Cls, ctx: &[u32], sel: u32) -> [f32; 2] {
         let (b, wb) = &self.base[cls as usize];
-        let w = &self.w[wb + sel as usize * MAX_IN..][..MAX_IN];
+        let w = &self.w[wb + (sel as usize * KINDS + self.kind) * MAX_IN..][..MAX_IN];
         let mut s = 0i64;
         for ((&c, b), w) in ctx.iter().zip(b).zip(w) {
             s += self.sv[b + c as usize] as i64 * *w as i64;
@@ -498,12 +524,12 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// (種類 | 値 << 8 | 選択 << 16), 文脈... の並び
+    /// (種類 | 値 << 8 | フレームの種類 << 9 | 選択 << 16), 文脈... の並び
     pub fn words(&self) -> &[u32] {
         &self.v
     }
-    fn push(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32) {
-        self.v.push((cls as u32) | v << 8 | sel << 16);
+    fn push(&mut self, cls: Cls, ctx: &[u32], sel: u32, v: u32, kind: usize) {
+        self.v.push((cls as u32) | v << 8 | (kind as u32) << 9 | sel << 16);
         self.v.extend(ctx);
     }
 }
@@ -516,6 +542,7 @@ impl Model {
             let cls = ALL[(h & 255) as usize];
             let n = CLASSES[cls as usize].0.len();
             let ctx = &t.v[i + 1..i + 1 + n];
+            self.kind = (h >> 9 & 3) as usize;
             let mut st = [0; MAX_IN];
             let (wi, p) = self.eval(cls, ctx, h >> 16, &mut st);
             self.update(cls, ctx, wi, &st, p, (h >> 8) & 1);

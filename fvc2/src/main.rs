@@ -26,7 +26,7 @@ Speed / quality:
                        also use the learned loop filter)
   --filter MODE        none | deblock | restore | learned  override the preset's loop filter
   --cqp N              chroma quantizer offset, steps of 4 (default 32)
-  --lambda X           rate-distortion multiplier (default 0.09 video, 0.11 still)
+  --lambda X           rate-distortion multiplier (default 0.07 video, 0.11 still)
 
 Video:
   --keyint N           distance between I frames (default 250, 0 = first frame only)
@@ -232,7 +232,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         qp: o.qp.unwrap_or(512),
         cqp_off: o.cqp.unwrap_or(d.cqp_off) / 4 * 4,
         effort,
-        lambda: o.lambda.unwrap_or(if video { 0.09 } else { d.lambda }),
+        lambda: o.lambda.unwrap_or(if video && !effort.fast { 0.07 } else if video { 0.09 } else { d.lambda }),
         filter: o.filter.unwrap_or(if fast.is_none() { 1 } else if effort.fast { 2 } else { 3 }),
         keyint: o.keyint.unwrap_or(250),
         fast,
@@ -249,7 +249,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         scenecut: video && !o.no_scenecut,
         rd: fast.is_some() && !effort.fast,
         gop: if video { o.gop.unwrap_or(if effort.fast { 8 } else { 32 }) } else { 1 },
-        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-40, 24, 40, 56, 64, 72] } else if video { [-40, 24, 48, 72, 88, 96] } else { [0; 6] },
+        qp_off: if let Some(Ok(v)) = o.qpoff.clone().map(<[i32; 6]>::try_from) { v } else if video && effort.fast { [-40, 24, 40, 56, 64, 72] } else if video { [-32, 16, 36, 60, 80, 92] } else { [0; 6] },
         ..d
     };
     (c, name)
@@ -701,7 +701,7 @@ fn train(out: &str, a: &[String]) -> R<()> {
         let mut all: Vec<&(fvc2::entropy::Trace, f64)> = res.iter().flatten().collect();
         let mut s = 1u64;
         let mut m = Model::blank();
-        for lr in [6, 2] {
+        for lr in [24, 8] {
             for i in (1..all.len()).rev() {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 all.swap(i, (s >> 33) as usize % (i + 1));

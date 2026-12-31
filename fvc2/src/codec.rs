@@ -489,6 +489,11 @@ fn motion_field(un: &Units, poc: i32, refs: &[Arc<RefFrame>]) -> Vec<(i16, i16)>
         .collect()
 }
 
+/// 混合の重みを分けるための、フレームの種類。
+fn frame_kind(anchor: bool, refd: bool) -> usize {
+    if anchor { 0 } else if refd { 1 } else { 2 }
+}
+
 /// 色差の qp。差は 4 刻みで送る。
 fn chroma_qp(qp: i32, cfg: &Config) -> i32 {
     (qp + cfg.cqp_off.clamp(-512, 508) / 4 * 4).clamp(0, QP_MAX)
@@ -676,6 +681,8 @@ struct Ready {
     /// このフレームから学習した補間フィルター
     learned: Vec<dict::Free>,
     store: Option<Arc<Store>>,
+    /// `Model::kind`
+    kind: usize,
 }
 
 /// 解析を待つ GOP (最後が I / P)。
@@ -910,6 +917,7 @@ impl Encoder {
                 let start = if r.ty == FrameType::I { None } else { model.take() };
                 let mut e = Enc::new(start.unwrap_or_else(Model::pretrained_video));
                 e.trace = record.then(Trace::default);
+                e.m.kind = r.kind;
                 ppm::put_info(&mut e, &r.side);
                 let (w, h) = (r.rec.f.p[0].w, r.rec.f.p[0].h);
                 let mut un = Units::new(w, h);
@@ -1002,7 +1010,7 @@ impl Encoder {
                 let head = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..cfg.clone() }, 0, refd, poc - base);
                 let s = &refs[0];
                 let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false, mid: false });
-                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false, tools: false }, refs: vec![], side: Default::default(), sb: SB_VIDEO, learned: vec![], store: None }));
+                copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false, tools: false }, refs: vec![], side: Default::default(), sb: SB_VIDEO, learned: vec![], store: None, kind: 0 }));
                 continue;
             }
             let mid = cfg.middle && has_middle(&refs, poc);
@@ -1013,6 +1021,7 @@ impl Encoder {
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
             let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
             let fz = self.frozen.clone().filter(|_| !intra).unwrap_or_else(|| Arc::new(Frozen::new(&Model::pretrained_video())));
+            let fz = Arc::new(fz.with_kind(frame_kind(depth == 0, refd)));
             let org = cl.as_ref().unwrap_or(org);
             // 辞書: I フレームで初めに戻し、P フレームで直前の P から学習した分を入れ替える
             let mut upd = vec![];
@@ -1223,7 +1232,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     }
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
-    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist, buf: false, mid: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store }
+    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist, buf: false, mid: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store, kind: frame_kind(t.ty != FrameType::B, t.refd) }
 }
 
 /// 縮小画像での、バッファーのページとの差 (画像のばらつきに対する比)。
@@ -1422,6 +1431,7 @@ impl<'a> Decoder<'a> {
             if hd.ty as u8 != ty || !hd.video {
                 return Err("corrupt frame header".into());
             }
+            s.m.kind = frame_kind(hd.ty != FrameType::B, hd.refd);
             info = Some((s, i));
             hd
         } else {
