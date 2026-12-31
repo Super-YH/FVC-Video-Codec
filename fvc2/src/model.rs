@@ -10,7 +10,7 @@ pub const SB: usize = 8;
 /// 動画の RD 決定で使う最上位ブロック (log2) の最小値。フレームごとに 6..=8 から選ぶ。
 pub const SB_VIDEO: usize = 6;
 /// 参照の最大数 (ブロックバッファーを含む)。
-pub const MAX_REFS: usize = 9;
+pub const MAX_REFS: usize = 10;
 /// `Src::ft` の特別な値: 4 タップと 16 タップ (0: 8 タップ、1..256: 辞書)
 pub const TAP4: u16 = 256;
 pub const TAP16: u16 = 257;
@@ -52,11 +52,13 @@ pub struct Units {
     /// 参照フレームの動き場 (16x16 ごと、画像全体) と、その動きの時間の距離
     pub tm: Option<(std::sync::Arc<Vec<(i16, i16)>>, i32)>,
     pub tw: usize,
+    /// 中間フレームの参照番号 (0: なし)
+    pub mid: u8,
 }
 
 impl Units {
     pub fn new(w: usize, h: usize) -> Self {
-        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; MAX_REFS], tm: None, tw: 0 }
+        Units { w: w / 8, h: h / 8, v: vec![Unit::default(); w / 8 * (h / 8)], warp: false, ox: 0, oy: 0, dist: [0; MAX_REFS], tm: None, tw: 0, mid: 0 }
     }
     /// 時間の距離に比例させた動き。
     fn scale(&self, mv: (i16, i16), from: i32, rf: u8) -> (i16, i16) {
@@ -88,6 +90,10 @@ impl Units {
         };
         add(l);
         add(a);
+        if self.mid > 0 {
+            // 中間フレームの同じ位置
+            add(Some(Unit { coded: true, mode: MODE_INTER, src: [Src { mode: MODE_INTER, rf: self.mid, ..Src::default() }, Src::default()], ..Unit::default() }));
+        }
         if self.warp {
             add(self.near(x + w, y - 1, n));
             add(self.near(x - 1, y + h, n));
@@ -98,7 +104,7 @@ impl Units {
                     add(Some(Unit { coded: true, mode: MODE_INTER, src: [a, b], blend: 1, ..Unit::default() }));
                 }
             }
-            o.truncate(5);
+            o.truncate(5 + (self.mid > 0) as usize);
         }
         o
     }

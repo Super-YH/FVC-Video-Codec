@@ -7,6 +7,7 @@ pub mod entropy;
 pub mod fast;
 pub mod filter;
 pub mod frame;
+pub mod interp;
 pub mod line;
 pub mod model;
 pub mod ppm;

@@ -6,6 +6,7 @@ use crate::fast;
 use crate::frame::{Frame, Plane};
 use crate::model::*;
 use crate::predict::{self, RefPic};
+use crate::interp;
 use crate::ppm;
 use crate::pqmf;
 use crate::prof::section;
@@ -69,13 +70,15 @@ pub struct Config {
     /// 動画: ブロックバッファーと、PQMF の帯域画像による補正を使う
     pub buffer: bool,
     pub pqmf: bool,
+    /// 動画: 前後のフレームから作った中間フレームを参照に加える
+    pub middle: bool,
     /// qp の差: I フレーム、B フレームの階層 1, 2, 3
     pub qp_off: [i32; 6],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { qp: 384, cqp_off: 32, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, gop_auto: false, scenecut: false, refs: 4, sb: 0, buffer: true, pqmf: true, qp_off: [0; 6] }
+        Config { qp: 384, cqp_off: 32, effort: Effort { modes: 3, bt: 2, tx: 1, blend: 5, fast: false, bi: 0, quick: false, ktx: 0, warp: 0, far: false, filt: 0, tools: 0 }, lambda: 0.11, chroma_weight: 1.0, dirtx: true, filter: 1, keyint: 0, par: true, fast: None, rd: false, aq: 0.0, denoise: true, color: true, repaint: true, gop: 1, gop_auto: false, scenecut: false, refs: 4, sb: 0, buffer: true, pqmf: true, middle: true, qp_off: [0; 6] }
     }
 }
 
@@ -130,6 +133,8 @@ pub struct RefFrame {
     pub mdist: i32,
     /// ブロックバッファーのページか
     pub buf: bool,
+    /// 前後から作った中間フレームか (`buf` も真。`mvs` は refs[0] への動き)
+    pub mid: bool,
 }
 
 impl RefFrame {
@@ -141,8 +146,21 @@ impl RefFrame {
     pub fn buffer(f: &Frame, half: bool) -> Self {
         let r = RefPic::new(f);
         let h = if half { predict::half_planes(&r.p[0]) } else { Default::default() };
-        RefFrame { poc: i32::MIN / 2, small: if half { fast::small(&f.p[0]) } else { Plane::default() }, half: h, r, f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: true }
+        RefFrame { poc: i32::MIN / 2, small: if half { fast::small(&f.p[0]) } else { Plane::default() }, half: h, r, f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: true, mid: false }
     }
+}
+
+/// 前後の参照から作った中間フレームを、3 枚目の参照として加える。`half`: 探索用の画像も作る。
+fn add_middle(refs: &mut Vec<Arc<RefFrame>>, poc: i32, half: bool) {
+    let [a, b] = [0, 1].map(|i| refs[i].clone());
+    let (f, mvs) = interp::between((&a.f, &a.r), (&b.f, &b.r), poc - a.poc, b.poc - poc, Some((&b.mvs, b.mdist)));
+    let r = RefFrame { mvs: Arc::new(mvs), mdist: poc - a.poc, mid: true, ..RefFrame::buffer(&f, half) };
+    refs.insert(2, Arc::new(r));
+}
+
+/// 中間フレームを作れるか: 過去と未来の参照がある。
+fn has_middle(refs: &[Arc<RefFrame>], poc: i32) -> bool {
+    refs.len() > 1 && !refs[0].buf && !refs[1].buf && refs[0].poc < poc && refs[1].poc > poc && refs[0].f.p[0].w >= 32 && refs[0].f.p[0].h >= 32
 }
 
 /// 復元済みフレームの置き場。最後の数枚の I / P と、参照される B を持つ。
@@ -324,6 +342,8 @@ struct Task<'a> {
     page: u8,
     dst: u8,
     ops: Vec<store::Op>,
+    /// 中間フレームを参照に加える
+    mid: bool,
 }
 
 /// 調べるフィルターの番号: 番号の符号量の小さい順に `n` 個と、新しく入れ替えたもの。
@@ -439,7 +459,8 @@ fn link(un: &mut Units, poc: i32, refs: &[Arc<RefFrame>]) {
     for (d, r) in un.dist.iter_mut().zip(refs) {
         *d = r.gap(poc);
     }
-    un.tm = refs.iter().take(2).filter(|r| r.mdist != 0).min_by_key(|r| (poc - r.poc).abs()).map(|r| (r.mvs.clone(), r.mdist));
+    un.mid = refs.iter().position(|r| r.mid).unwrap_or(0) as u8;
+    un.tm = refs.iter().take(2 + (un.mid > 0) as usize).filter(|r| r.mdist != 0).min_by_key(|r| (!r.mid, (poc - r.poc).abs())).map(|r| (r.mvs.clone(), r.mdist));
     un.tw = r_width(refs);
 }
 
@@ -457,6 +478,10 @@ fn motion_field(un: &Units, poc: i32, refs: &[Arc<RefFrame>]) -> Vec<(i16, i16)>
             let s = u.src[0];
             if s.mode != crate::predict::MODE_INTER {
                 return (0, 0);
+            }
+            if refs[s.rf as usize].mid {
+                let m = refs[s.rf as usize].mvs[y * un.w.div_ceil(2) + x];
+                return ((m.0 + s.mv.0).clamp(-4000, 4000), (m.1 + s.mv.1).clamp(-4000, 4000));
             }
             let f = |v: i16| if s.rf == 0 || d[s.rf as usize] == 0 { v } else { (v as i32 * d[0] / d[s.rf as usize]).clamp(-4000, 4000) as i16 };
             (f(s.mv.0), f(s.mv.1))
@@ -530,6 +555,8 @@ struct Side {
     page: u8,
     dst: u8,
     ops: Vec<store::Op>,
+    /// 中間フレームを参照に加える
+    mid: bool,
 }
 
 impl Side {
@@ -556,6 +583,7 @@ impl Side {
             o[0] |= 16;
             store::write(&self.ops, &mut t);
         }
+        o[0] |= (self.mid as u8) << 5;
         b.push(o.remove(0));
         b.extend(t);
         ppm::Info { b, blob: o }
@@ -588,6 +616,7 @@ impl Side {
         if k & 16 != 0 {
             s.ops = store::read(&i.b, &mut p).ok_or(E)?;
         }
+        s.mid = k & 32 != 0;
         Ok(s)
     }
 }
@@ -972,9 +1001,14 @@ impl Encoder {
             if !intra && page == 0 && is_copy(org, &refs[0].f, cfg.qp) {
                 let head = frame_header(FrameType::Copy, 0, &Config { dirtx: false, ..cfg.clone() }, 0, refd, poc - base);
                 let s = &refs[0];
-                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false });
+                let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false, mid: false });
                 copies.push(Some(Ready { ty: FrameType::Copy, poc, qp: cfg.qp, head, rec, trees: vec![], fc: FrameCtx { nref: 0, dirtx: false, ktx: false, tools: false }, refs: vec![], side: Default::default(), sb: SB_VIDEO, learned: vec![], store: None }));
                 continue;
+            }
+            let mid = cfg.middle && has_middle(&refs, poc);
+            if mid {
+                let _t = section("middle frame");
+                add_middle(&mut refs, poc, true);
             }
             let ty = if intra { FrameType::I } else if depth > 0 { FrameType::B } else { FrameType::P };
             let off = if intra { cfg.qp_off[0] } else if depth > 0 { cfg.qp_off[depth.min(5)] } else { 0 };
@@ -994,7 +1028,7 @@ impl Encoder {
             }
             let sm = if cl.is_some() { fast::small(&org.p[0]) } else { sm };
             let store = self.store.clone();
-            tasks.push(Task { bank: self.bank.clone(), upd, store, page, dst: if depth > 0 { 0 } else { self.page }, ops, org, small: sm, poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, QP_MAX), refs, fz, dqs: dq.clone() });
+            tasks.push(Task { mid, bank: self.bank.clone(), upd, store, page, dst: if depth > 0 { 0 } else { self.page }, ops, org, small: sm, poc, base, refd, ty, qp: (cfg.qp + off).clamp(0, QP_MAX), refs, fz, dqs: dq.clone() });
             copies.push(None);
         }
         let mut done = vec![];
@@ -1044,7 +1078,7 @@ impl Encoder {
             put_uv(&mut data, h.len());
             data.extend(h);
             let s = &refs[0];
-            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false });
+            let rec = Arc::new(RefFrame { poc, f: s.f.clone(), r: s.r.clone(), small: s.small.clone(), half: s.half.clone(), mvs: Default::default(), mdist: 0, buf: false, mid: false });
             if refd {
                 self.dpb.push(rec.clone(), depth == 0);
             }
@@ -1118,7 +1152,7 @@ impl Encoder {
         let side = taps.iter().any(|t| t.is_some()).then(|| Side { taps, ..Side::default() }.write(vec![]));
         head[k] |= (side.is_some() as u8) << 6;
         let r = if refd { RefPic::new(&rec) } else { RefPic::empty() };
-        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist, buf: false });
+        let rec = Arc::new(RefFrame { poc, f: rec, half: if refd && cfg.fast.is_some() { predict::half_planes(&r.p[0]) } else { Default::default() }, r, small, mvs, mdist, buf: false, mid: false });
         if refd {
             self.dpb.push(rec.clone(), depth == 0);
         }
@@ -1181,7 +1215,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     b.extend(&head[2..]);
     head.truncate(1);
     head[0] &= 128 | 3;
-    let side = Side { taps, upd: t.upd, gains, page: t.page, dst: t.dst, ops: t.ops }.write(b);
+    let side = Side { taps, upd: t.upd, gains, page: t.page, dst: t.dst, ops: t.ops, mid: t.mid }.write(b);
     let mut learned = vec![];
     if t.ty == FrameType::P && cfg.effort.filt > 0 {
         let y: Vec<&predict::RefPlane> = t.refs.iter().map(|r| &r.r.p[0]).collect();
@@ -1189,7 +1223,7 @@ fn finish_frame(t: Task, d: Decided, cfg: &Config) -> Ready {
     }
     let r = if t.refd { RefPic::new(&rec) } else { RefPic::empty() };
     let half = if t.refd { predict::half_planes(&r.p[0]) } else { Default::default() };
-    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist, buf: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store }
+    Ready { ty: t.ty, poc: t.poc, qp: t.qp, head, rec: Arc::new(RefFrame { poc: t.poc, f: rec, r, half, small: t.small, mvs, mdist, buf: false, mid: false }), trees: d.trees, fc: FrameCtx { nref, dirtx: false, ktx: true, tools: cfg.effort.tools > 0 }, refs: t.refs, side, sb, learned, store }
 }
 
 /// 縮小画像での、バッファーのページとの差 (画像のばらつきに対する比)。
@@ -1408,7 +1442,7 @@ impl<'a> Decoder<'a> {
         }
         let mut filters = 0;
         let rf = if hd.ty == FrameType::Copy {
-            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), mdist: 0, buf: false }
+            RefFrame { poc, f: refs[0].f.clone(), r: refs[0].r.clone(), small: Plane::default(), half: Default::default(), mvs: Default::default(), mdist: 0, buf: false, mid: false }
         } else {
             let (w, h) = (pad8(self.w), pad8(self.h));
             let (mut s, side) = match info {
@@ -1423,6 +1457,12 @@ impl<'a> Decoder<'a> {
             if side.page > 0 {
                 let r = self.store.as_ref().and_then(|s| s.reference(side.page as usize - 1, false));
                 refs.push(r.filter(|_| !intra).ok_or("missing buffer page")?);
+            }
+            if side.mid {
+                if !has_middle(&refs, poc) {
+                    return Err("missing reference frame".into());
+                }
+                add_middle(&mut refs, poc, false);
             }
             let mut pic = Pic::new(w, h, hd.qp, hd.cqp, refs.iter().map(|r| &r.r).collect(), hd.dirtx);
             pic.fc.ktx = hd.video;
@@ -1457,7 +1497,7 @@ impl<'a> Decoder<'a> {
                 };
                 self.store = Some(Arc::new(s.update(&f, prev.map(|r| &r.f), side.dst as usize, st, &side.ops)));
             }
-            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist, buf: false }
+            RefFrame { poc, r: if hd.refd { RefPic::new(&f) } else { RefPic::empty() }, f, small: Plane::default(), half: Default::default(), mvs, mdist, buf: false, mid: false }
         };
         self.log.push(FrameInfo { ty: hd.ty, poc, qp: hd.qp, filter: hd.filt, refd: hd.refd, bytes: b.len(), filters, sb: if hd.ty == FrameType::Copy { 0 } else { 1 << hd.sb } });
         let rf = Arc::new(rf);

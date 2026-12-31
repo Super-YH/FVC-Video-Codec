@@ -599,7 +599,7 @@ pub fn motion(r: &RefPlane, x: usize, y: usize, w: usize, h: usize, mv: (i32, i3
 }
 
 /// 6 タップ、1/16 画素の補間係数 (和 64)。
-const LZ16: [[i32; 6]; 16] = [
+pub const LZ16: [[i32; 6]; 16] = [
     [0, 0, 64, 0, 0, 0],
     [1, -3, 63, 4, -1, 0],
     [1, -5, 62, 8, -2, 0],

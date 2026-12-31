@@ -36,6 +36,7 @@ Video:
   --sb N               superblock size 64 | 128 | 256 | auto (128 above 640x480)
   --tools LIST         all | none | any of e8,tns,band,line (default all from medium up)
   --no-buffer          do not keep blocks in the block buffer (returning scenes/background)
+  --no-middle          no motion-interpolated middle frame as an extra reference
   --no-pqmf            no in-loop correction of the PQMF band images
   --no-scenecut        do not detect scene cuts (a cut switches the block buffer page)
   --qpoff I,B1..B5     qp offsets of I and the five B levels
@@ -95,6 +96,7 @@ struct Opt {
     no_scenecut: bool,
     no_buffer: bool,
     no_pqmf: bool,
+    no_middle: bool,
     gop_auto: bool,
     refs: Option<usize>,
     tools: Option<u8>,
@@ -185,6 +187,7 @@ fn opts(a: &[String]) -> R<Opt> {
                 o.tools = Some(t);
             }
             "--no-buffer" => o.no_buffer = true,
+            "--no-middle" => o.no_middle = true,
             "--no-pqmf" => o.no_pqmf = true,
             "--no-scenecut" => o.no_scenecut = true,
             "--target-bytes" => o.target = Some(num(k, v()?)?),
@@ -241,6 +244,7 @@ fn config(o: &Opt, video: bool) -> (Config, String) {
         sb: o.sb,
         buffer: !o.no_buffer,
         pqmf: !o.no_pqmf,
+        middle: !o.no_middle && !effort.fast,
         gop_auto: video && (o.gop_auto || o.gop.is_none() && !effort.fast),
         scenecut: video && !o.no_scenecut,
         rd: fast.is_some() && !effort.fast,

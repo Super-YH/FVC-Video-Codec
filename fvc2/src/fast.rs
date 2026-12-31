@@ -937,7 +937,7 @@ pub fn prepare<'a>(org: &'a Frame, sm: &Plane, poc: i32, refs: &'a [Arc<RefFrame
     let cm: [_; 2] = std::array::from_fn(|i| refs.get(i).map_or((1, vec![]), |r| coarse(sm, &r.small)));
     // 参照フレーム自身の動き場を、今のフレームからの距離に伸縮して初期値にする
     let pmv: [Vec<(i16, i16)>; 2] = std::array::from_fn(|i| {
-        let Some(r) = refs.iter().min_by_key(|r| ((poc - r.poc).abs(), r.mvs.is_empty())).filter(|r| r.mdist != 0) else { return vec![] };
+        let Some(r) = refs.iter().min_by_key(|r| (!r.mid, (poc - r.poc).abs(), r.mvs.is_empty())).filter(|r| r.mdist != 0) else { return vec![] };
         let f = |v: i16| (v as i32 * dist[i] / r.mdist).clamp(-4000, 4000) as i16;
         r.mvs.iter().map(|m| (f(m.0), f(m.1))).collect()
     });
@@ -1240,7 +1240,7 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
             .map(|(p, f)| {
                 s.spawn(move || {
                     let r = predict::RefPic::new(f);
-                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: false })
+                    Arc::new(RefFrame { poc: *p, half: predict::half_planes(&r.p[0]), r, small: small(&f.p[0]), f: Frame::new(0, 0), mvs: Default::default(), mdist: 0, buf: false, mid: false })
                 })
             })
             .collect();

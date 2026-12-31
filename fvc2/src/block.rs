@@ -1068,7 +1068,7 @@ impl Search<'_, '_> {
         }
         let mut bj = cand.iter().map(|c| c.j).fold(f32::MAX, f32::min);
         // 誤差が大きければ、遠い参照フレームとブロックバッファーも調べる (隠れていた部分など)
-        if nref > 2 && (self.ef.far || self.pic.un.dist[nref - 1] == 0) && bj > (w * h) as f32 * me.quiet * 1.5 {
+        if nref > 2 && (self.ef.far || self.pic.un.dist[2..nref].contains(&0)) && bj > (w * h) as f32 * me.quiet * 1.5 {
             let near = one.iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0)).map(|o| o.1);
             for rf in 2..nref {
                 let mut c = std::mem::take(&mut start[rf]);
