@@ -964,11 +964,12 @@ impl Encoder {
         let clean: Vec<Option<Frame>> = set
             .iter()
             .map(|&(f, _, depth, refd)| {
-                let k = [1.0, 1.0, 0.6, 0.0][depth.min(3)];
+                // (強さ, 前後の枚数)。長く参照される I / P ほど強く、多くのフレームで
+                let (k, far) = [(1.5, 8), (0.7, 4), (0.3, 4), (0.0, 0)][depth.min(3)];
                 if !cfg.denoise || !refd || k == 0.0 {
                     return None;
                 }
-                let mut near: Vec<&(i32, Frame)> = pool.iter().copied().filter(|p| p.0 != f.0 && (p.0 - f.0).abs() <= 2).collect();
+                let mut near: Vec<&(i32, Frame)> = pool.iter().copied().filter(|p| p.0 != f.0 && (p.0 - f.0).abs() <= far).collect();
                 near.sort_by_key(|p| (p.0 - f.0).abs());
                 if near.is_empty() {
                     return None;

@@ -1232,8 +1232,21 @@ pub fn activity(a: &Plane, b: &Plane) -> (f32, f32) {
     (inter as f32 / n.max(1) as f32, intra as f32 / n.max(1) as f32)
 }
 
+/// 動きを合わせた予測 `t` を混ぜる強さ (Q8)。4x4 の平均の差で決める: 雑音なら平均で消えるが、動きや明るさのずれは残る。
+fn trust(t: &[i32], o: &[i16], os: usize, w: usize, sig: f32) -> i32 {
+    let mut s = 0i32;
+    for (j, t) in t.chunks_exact(4 * w).enumerate() {
+        for x in (0..w).step_by(4) {
+            let d: i32 = (0..4).map(|y| t[y * w + x..][..4].iter().zip(&o[(4 * j + y) * os + x..][..4]).map(|(a, &b)| a - b as i32).sum::<i32>()).sum();
+            s += d * d / 16;
+        }
+    }
+    let e = s as f32 / t.len() as f32 / (sig * 0.15).powi(2);
+    (256.0 * (-0.5 * e).exp()) as i32
+}
+
 /// 参照の元になるフレームの雑音を、動きを合わせた前後の原画との加重平均で減らす。
-/// `near`: 近い順の原画 (高々 4 枚)。画素の差が量子化幅に比べて小さいほど強く混ぜる。
+/// `near`: 近い順の原画 (高々 16 枚)。画素の差が量子化幅に比べて小さいほど強く混ぜる。
 pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c: FastCfg, fz: &Frozen) -> Frame {
     let (w, h) = (org.p[0].w, org.p[0].h);
     let sm = small(&org.p[0]);
@@ -1253,7 +1266,7 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
     let cx: Vec<Ctx> = refs.chunks(2).map(|r| prepare(org, &sm, poc, r, qp, qp, sf * sf * 0.05, FastCfg { ref2: true, satd: false, quiet: 0.03, subpel: 1, ..c }, fz)).collect();
     // 混ぜる重み (Q8) を画素の差 (0..=255) から引く。距離が遠いほど弱い
     let sig = (sf * k).max(2.0);
-    let tab = |d: i32| -> Vec<i32> { (0..256).map(|x| (256.0 * if d.abs() == 1 { 0.6 } else { 0.4 } * (-(x * x) as f32 / (2.0 * sig * sig)).exp()) as i32).collect() };
+    let tab = |d: i32| -> Vec<i32> { let wt = match d.abs() { 1 => 0.6, 2 => 0.4, _ => 0.3 }; (0..256).map(|x| (256.0 * wt * (-(x * x) as f32 / (2.0 * sig * sig)).exp()) as i32).collect() };
     let tabs: Vec<Vec<i32>> = refs.iter().map(|r| tab(r.poc - poc)).collect();
     let mut out = Frame::new(w, h);
     let [a, b, d] = &mut out.p;
@@ -1261,7 +1274,7 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
     par_chunks(&mut rows, 1, |by, r| {
         let r = &mut r[0];
         let y = by * 16;
-        let mut left = [(0, 0); 4];
+        let mut left = [(0, 0); 16];
         let mut t = vec![];
         for x in (0..w).step_by(16) {
             // 端のはみ出しは 8 画素単位なので、ブロックを 8x8 に落とす
@@ -1271,16 +1284,15 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
                 if n.x >= w || n.y >= h {
                     continue;
                 }
-                let mut mv = vec![];
+                // 参照ごとの (動き, 混ぜる強さ)
+                let mut mv: Vec<((i32, i32), i32)> = vec![];
                 for i in 0..refs.len() {
                     let cx = &cx[i / 2];
                     let mut cand = cx.starts(&n, i % 2);
                     cand.extend([left[i], (0, 0)]);
                     let p = cx.search(&n, (i % 2) as u8, &cand, left[i]);
                     left[i] = (p.src.mv.0 as i32, p.src.mv.1 as i32);
-                    // 動きが合っていないブロックは弱める
-                    let e = p.j / (n.w() * n.h()) as f32 / sig;
-                    mv.push((left[i], if e < 0.6 { 256 } else if e < 1.2 { 128 } else { 32 }));
+                    mv.push((left[i], 0));
                 }
                 for pl in 0..3 {
                     let s = (pl > 0) as usize;
@@ -1293,8 +1305,12 @@ pub fn denoise(org: &Frame, poc: i32, near: &[&(i32, Frame)], qp: i32, k: f32, c
                             acc[j * bw + i].0 = 256 * o.v[(py + j) * o.w + px + i] as i32;
                         }
                     }
-                    for (i, &(mv, g)) in mv.iter().enumerate() {
-                        predict::motion(&refs[i].r.p[pl], px, py, bw, bh, mv, pl > 0, &mut t);
+                    for (i, (mv, g)) in mv.iter_mut().enumerate() {
+                        predict::motion(&refs[i].r.p[pl], px, py, bw, bh, *mv, pl > 0, &mut t);
+                        if pl == 0 {
+                            *g = trust(&t, &o.v[py * o.w + px..], o.w, bw, sig);
+                        }
+                        let g = *g;
                         for (j, (acc, t)) in acc.chunks_exact_mut(bw).zip(t.chunks_exact(bw)).enumerate() {
                             for ((a, &v), &u) in acc.iter_mut().zip(t).zip(&o.v[(py + j) * o.w + px..]) {
                                 let k = tabs[i][(v - u as i32).unsigned_abs().min(255) as usize] * g >> 8;
