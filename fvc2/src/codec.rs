@@ -965,7 +965,7 @@ impl Encoder {
             .iter()
             .map(|&(f, _, depth, refd)| {
                 // (強さ, 前後の枚数)。長く参照される I / P ほど強く、多くのフレームで
-                let (k, far) = [(if self.is_intra(f.0) { 1.3 } else { 1.5 }, 8), (1.0, 4), (0.6, 4), (0.0, 0)][depth.min(3)];
+                let (k, far) = [if self.is_intra(f.0) { (1.3, 8) } else { (1.5, 5) }, (1.0, 4), (0.6, 4), (0.0, 0)][depth.min(3)];
                 if !cfg.denoise || !refd || k == 0.0 {
                     return None;
                 }
